@@ -143,7 +143,8 @@ func (s *Session) Rollback() (err error) {
 // RollbackTo ...
 func (s *Session) RollbackTo(savepoint string) (err error) {
 	if s.tx != nil && s.transaction == true {
-		_, err = s.tx.Exec("rollback to " + savepoint)
+		quoted := NewBuilder(s.GetIEngin().GetDriver()).AddFieldQuotes(savepoint)
+		_, err = s.tx.Exec("rollback to " + quoted)
 		if err != nil {
 			s.GetIEngin().GetLogger().Error(err.Error())
 			return
@@ -154,7 +155,8 @@ func (s *Session) RollbackTo(savepoint string) (err error) {
 
 func (s *Session) SavePoint(savepoint string) (err error) {
 	if s.tx != nil && s.transaction == true {
-		_, err = s.tx.Exec("savepoint " + savepoint)
+		quoted := NewBuilder(s.GetIEngin().GetDriver()).AddFieldQuotes(savepoint)
+		_, err = s.tx.Exec("savepoint " + quoted)
 		if err != nil {
 			s.GetIEngin().GetLogger().Error(err.Error())
 			return
@@ -276,7 +278,13 @@ func (s *Session) Execute(sqlstring string, args ...interface{}) (rowsAffected i
 		s.lastSql = ""
 	}
 
-	var operType = strings.ToLower(sqlstring[0:6])
+	trimmedSQL := strings.TrimSpace(sqlstring)
+	if len(trimmedSQL) < 6 {
+		err = errors.New("sql statement is empty or too short")
+		s.GetIEngin().GetLogger().Error(err.Error())
+		return
+	}
+	var operType = strings.ToLower(trimmedSQL[0:6])
 	if operType == "select" {
 		err = errors.New("Execute does not allow select operations, please use Query")
 		s.GetIEngin().GetLogger().Error(err.Error())

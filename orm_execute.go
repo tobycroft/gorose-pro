@@ -2,8 +2,43 @@ package gorose
 
 import (
 	"errors"
+	"math"
 	"reflect"
+	"strconv"
+	"strings"
 )
+
+type incrementExpression struct {
+	operator string
+	value    interface{}
+}
+
+func numericIncrementValue(value interface{}) (interface{}, error) {
+	if value == nil {
+		return nil, errors.New("自增步长必须为数")
+	}
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return value, nil
+	case reflect.Float32, reflect.Float64:
+		number := rv.Float()
+		if math.IsNaN(number) || math.IsInf(number, 0) {
+			return nil, errors.New("自增步长必须为有限数值")
+		}
+		return value, nil
+	case reflect.String:
+		number := strings.TrimSpace(rv.String())
+		parsed, err := strconv.ParseFloat(number, 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return nil, errors.New("自增步长必须为数")
+		}
+		return number, nil
+	default:
+		return nil, errors.New("自增步长必须为数")
+	}
+}
 
 // Insert : insert data and get affected rows
 func (dba *Orm) Insert(data ...interface{}) (int64, error) {
@@ -111,21 +146,31 @@ func (dba *Orm) Increment(args ...interface{}) (int64, error) {
 	argLen := len(args)
 	var field string
 	var mode = "+"
-	var value = "1"
+	var value interface{} = 1
 	switch argLen {
 	case 1:
 		field = New(args[0]).String()
 	case 2:
 		field = New(args[0]).String()
-		value = New(args[1]).String()
+		value = args[1]
 	case 3:
 		field = New(args[0]).String()
-		value = New(args[1]).String()
+		value = args[1]
 		mode = New(args[2]).String()
 	default:
 		return 0, errors.New("参数数量只允许1个,2个或3个")
 	}
-	dba.Data(field + "=" + field + mode + value)
+	if !validIdentifier(field) {
+		return 0, errors.New("自增字段名不合法")
+	}
+	if mode != "+" && mode != "-" {
+		return 0, errors.New("自增运算符只允许+或-")
+	}
+	value, err := numericIncrementValue(value)
+	if err != nil {
+		return 0, err
+	}
+	dba.Data(Data{field: incrementExpression{operator: mode, value: value}})
 	return dba.Update()
 }
 

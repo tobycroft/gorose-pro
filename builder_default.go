@@ -9,7 +9,7 @@ import (
 )
 
 var operator = []string{"=", ">", "<", "!=", "<>", ">=", "<=", "like", "not like",
-	"in", "not in", "between", "not between", "regexp", "not regexp"}
+	"in", "not in", "between", "not between", "regexp", "not regexp", "is null", "is not null"}
 
 // BuilderDefault 默认构造器, 其他的可以继承这个, 重写方法即可
 type BuilderDefault struct {
@@ -207,7 +207,7 @@ func (b *BuilderDefault) BuildData(operType string) (string, string, string) {
 			return b.parseData(operType, New(data).SliceMapStringInterface())
 		}
 	case reflect.String:
-		return data.(string), "", ""
+		return ref.String(), "", ""
 	}
 	return "", "", ""
 }
@@ -227,9 +227,12 @@ func (b *BuilderDefault) BuildData2(operType string) (string, string, string) {
 		dataObj = append(dataObj, data)
 	case []map[string]interface{}, []Data: // insert multi datas ([]map[string]interface{})
 		sliceData := New(data).Slice()
+		if len(sliceData) == 0 {
+			return "", "", ""
+		}
 		// map 遍历的 key 天然唯一, 直接收集即可
 		for key := range sliceData[0].MapStringT() {
-			dataFields = append(dataFields, key)
+			dataFields = append(dataFields, b.current.AddFieldQuotes(key))
 		}
 		for _, itemt := range sliceData {
 			item := itemt.MapStringT()
@@ -249,7 +252,7 @@ func (b *BuilderDefault) BuildData2(operType string) (string, string, string) {
 		for key, val := range New(data).MapStringT() {
 			if operType == "insert" {
 				// insert
-				dataFields = append(dataFields, key)
+				dataFields = append(dataFields, b.current.AddFieldQuotes(key))
 				if val.Interface() == nil {
 					dataValuesSub = append(dataValuesSub, "null")
 				} else {
@@ -258,10 +261,11 @@ func (b *BuilderDefault) BuildData2(operType string) (string, string, string) {
 				}
 			} else if operType == "update" {
 				// update
+				quotedKey := b.current.AddFieldQuotes(key)
 				if val.Interface() == nil {
-					dataObj = append(dataObj, key+"=null")
+					dataObj = append(dataObj, quotedKey+"=null")
 				} else {
-					dataObj = append(dataObj, key+"="+b.GetPlaceholder())
+					dataObj = append(dataObj, quotedKey+"="+b.GetPlaceholder())
 					b.SetBindValues(val.Interface())
 				}
 			}
@@ -303,6 +307,9 @@ func (b *BuilderDefault) parseData(operType string, data []map[string]interface{
 	// 注入延迟合并的向量字段(VecData 作用在 struct/slice 数据上时)
 	if vd := b.IOrm.GetVectorData(); len(vd) > 0 {
 		for i := range data {
+			if data[i] == nil {
+				data[i] = make(map[string]interface{})
+			}
 			for k, v := range vd {
 				if _, exists := data[i][k]; !exists {
 					data[i][k] = v
@@ -319,6 +326,12 @@ func (b *BuilderDefault) parseData(operType string, data []map[string]interface{
 		// 定义插入1条数据的存储
 		var insertValuesSub []string
 		for _, key := range insertFields {
+			if increment, ok := item[key].(incrementExpression); ok {
+				quotedKey := b.current.AddFieldQuotes(key)
+				dataObj = append(dataObj, quotedKey+" = "+quotedKey+" "+increment.operator+" "+b.GetPlaceholder())
+				b.SetBindValues(increment.value)
+				continue
+			}
 			placeholder := b.GetPlaceholder()
 			expr := placeholder
 			if item[key] == nil {
@@ -387,7 +400,13 @@ func (b *BuilderDefault) BuildJoin() (s string, err error) {
 			case string:
 				break
 			default:
+				if args[0] == nil {
+					return "", errors.New("join table is nil")
+				}
 				rl := reflect.ValueOf(args[0])
+				if rl.Kind() == reflect.Ptr && rl.IsNil() {
+					return "", errors.New("join table is nil")
+				}
 				if tn := rl.MethodByName("TableName"); tn.IsValid() {
 					args[0] = tn.Call(nil)[0].String()
 				}
@@ -397,11 +416,31 @@ func (b *BuilderDefault) BuildJoin() (s string, err error) {
 		case 1: // join字符串 raw
 			w = fmt.Sprintf("%s%s", prefix, args[0])
 		case 2: // join表 + 字符串
-			w = fmt.Sprintf("%s%s ON %s", prefix, args[0], args[1])
+			table, tableOK := args[0].(string)
+			condition, conditionOK := args[1].(string)
+			if !tableOK || !conditionOK {
+				return "", errors.New("join format error")
+			}
+			w = quoteTableReference(prefix+table, b.current.AddFieldQuotes, false) + " ON " + condition
 		case 3: // join表 + (a字段=b字段)
-			w = fmt.Sprintf("%s%s ON %s = %s", prefix, args[0], args[1], args[2])
+			table, tableOK := args[0].(string)
+			left, leftOK := args[1].(string)
+			right, rightOK := args[2].(string)
+			if !tableOK || !leftOK || !rightOK {
+				return "", errors.New("join format error")
+			}
+			w = quoteTableReference(prefix+table, b.current.AddFieldQuotes, false) + " ON " +
+				b.current.AddFieldQuotes(left) + " = " + b.current.AddFieldQuotes(right)
 		case 4: // join表 + (a字段+关系+b字段)
-			w = fmt.Sprintf("%s%s ON %s %s %s", prefix, args[0], args[1], args[2], args[3])
+			table, tableOK := args[0].(string)
+			left, leftOK := args[1].(string)
+			op, opOK := args[2].(string)
+			right, rightOK := args[3].(string)
+			if !tableOK || !leftOK || !opOK || !rightOK || !inArray(op, b.GetOperator()) {
+				return "", errors.New("join format error")
+			}
+			w = quoteTableReference(prefix+table, b.current.AddFieldQuotes, false) + " ON " +
+				b.current.AddFieldQuotes(left) + " " + op + " " + b.current.AddFieldQuotes(right)
 		default:
 			err = errors.New("join format error")
 			b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
@@ -437,7 +476,7 @@ func (b *BuilderDefault) BuildFields() string {
 
 // BuildTable ...
 func (b *BuilderDefault) BuildTable() string {
-	return b.current.AddFieldQuotes(b.IOrm.GetTable())
+	return quoteTableReference(b.IOrm.GetTable(), b.current.AddFieldQuotes, b.IOrm.IsSubQuery())
 }
 
 // BuildGroup ...
@@ -532,12 +571,19 @@ func (b *BuilderDefault) parseWhere(ormApi IOrm) (string, error) {
 					where = append(where, condition+" ("+strings.Join(whereArr, " and ")+")")
 				}
 			case []interface{}: // 一维数组
+				if len(paramReal) == 0 {
+					return "", errors.New("where data is empty")
+				}
 				switch params[0].([]interface{})[0].(type) {
 				case map[string]interface{}:
 					var whereArrs [][]string
 					for _, iparamReal2 := range paramReal {
+						whereMap, ok := iparamReal2.(map[string]interface{})
+						if !ok {
+							return "", errors.New("where data format is wrong")
+						}
 						var whereArr []string
-						for key, val := range iparamReal2.(map[string]interface{}) {
+						for key, val := range whereMap {
 							whereArr = append(whereArr, b.current.AddFieldQuotes(key)+"="+b.GetPlaceholder())
 							b.SetBindValues(val)
 						}
@@ -642,17 +688,18 @@ func (b *BuilderDefault) parseParams(args []interface{}, _ IOrm) (s string, err 
 
 	switch paramsLength {
 	case 4: //SubWhere专用4+1参数
-		if !inArray(argsReal[1], b.GetOperator()) {
+		field, ok := argsReal[0].(string)
+		conditionSQL, conditionOK := argsReal[2].(string)
+		if !ok || !conditionOK || !inArray(argsReal[1], b.GetOperator()) {
 			err = errors.New("where parameter is wrong")
 			b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
 			return
 		}
 
-		//paramsToArr = append(paramsToArr, argsReal[0].(string))
-		paramsToArr = append(paramsToArr, b.current.AddFieldQuotes(argsReal[0].(string)))
+		paramsToArr = append(paramsToArr, b.current.AddFieldQuotes(field))
 		paramsToArr = append(paramsToArr, argsReal[1].(string))
 
-		paramsToArr = append(paramsToArr, "("+argsReal[2].(string)+")")
+		paramsToArr = append(paramsToArr, "("+conditionSQL+")")
 
 		var ar2 = New(argsReal[3]).Slice()
 		for _, item := range ar2 {
@@ -660,18 +707,23 @@ func (b *BuilderDefault) parseParams(args []interface{}, _ IOrm) (s string, err 
 		}
 
 	case 3: // 常规3个参数:  {"id",">",1}
-		//if !inArray(argsReal[1], b.GetRegex()) {
-		if !inArray(argsReal[1], b.GetOperator()) {
+		field, ok := argsReal[0].(string)
+		if !ok || !inArray(argsReal[1], b.GetOperator()) {
 			err = errors.New("where parameter is wrong")
 			b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
 			return
 		}
 
-		//paramsToArr = append(paramsToArr, argsReal[0].(string))
-		paramsToArr = append(paramsToArr, b.current.AddFieldQuotes(argsReal[0].(string)))
+		paramsToArr = append(paramsToArr, b.current.AddFieldQuotes(field))
 		paramsToArr = append(paramsToArr, argsReal[1].(string))
 
 		switch strings.Trim(strings.ToLower(New(argsReal[1]).String()), " ") {
+		case "is null", "is not null":
+			if argsReal[2] != nil {
+				err = errors.New("where parameter is wrong")
+				b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
+				return
+			}
 		//case "like", "not like":
 		//	paramsToArr = append(paramsToArr, b.GetPlaceholder())
 		//	b.SetBindValues(argsReal[2])
@@ -686,6 +738,11 @@ func (b *BuilderDefault) parseParams(args []interface{}, _ IOrm) (s string, err 
 
 		case "between", "not between":
 			var ar2 = New(argsReal[2]).Slice()
+			if len(ar2) < 2 {
+				err = errors.New("between requires two parameters")
+				b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
+				return
+			}
 			paramsToArr = append(paramsToArr, b.GetPlaceholder()+" and "+b.GetPlaceholder())
 			b.SetBindValues(ar2[0].Interface())
 			b.SetBindValues(ar2[1].Interface())
@@ -695,12 +752,20 @@ func (b *BuilderDefault) parseParams(args []interface{}, _ IOrm) (s string, err 
 			b.SetBindValues(argsReal[2])
 		}
 	case 2:
-		paramsToArr = append(paramsToArr, b.current.AddFieldQuotes(argsReal[0].(string)))
+		field, ok := argsReal[0].(string)
+		if !ok {
+			return "", errors.New("where field must be string")
+		}
+		paramsToArr = append(paramsToArr, b.current.AddFieldQuotes(field))
 		paramsToArr = append(paramsToArr, "=")
 		paramsToArr = append(paramsToArr, b.GetPlaceholder())
 		b.SetBindValues(argsReal[1])
 	case 1:
-		paramsToArr = append(paramsToArr, argsReal[0].(string))
+		condition, ok := argsReal[0].(string)
+		if !ok {
+			return "", errors.New("raw where condition must be string")
+		}
+		paramsToArr = append(paramsToArr, condition)
 	}
 
 	return strings.Join(paramsToArr, " "), nil

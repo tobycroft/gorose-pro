@@ -12,7 +12,9 @@ type BuilderPostgres struct {
 }
 
 // sqlstr := fmt.Sprintf("SELECT %s%s FROM %s%s%s%s%s%s%s%s",
-//		distinct, fields, table, join, where, group, having, order, limit, offset)
+//
+//	distinct, fields, table, join, where, group, having, order, limit, offset)
+//
 // select {distinct} {fields} from {table} {join} {where} {group} {having} {order} {limit} {offset}
 // {execute} {table} {data} {where}
 func init() {
@@ -41,9 +43,5 @@ func (b *BuilderPostgres) BuildExecute(o IOrm, operType string) (sqlStr string, 
 }
 
 func (*BuilderPostgres) AddFieldQuotes(field string) string {
-	// 复用全局预编译正则, 避免每次调用都重新编译正则表达式
-	if fieldReg.MatchString(field) {
-		return `"` + field + `"`
-	}
-	return field
+	return quoteIdentifier(field, `"`)
 }

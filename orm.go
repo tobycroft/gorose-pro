@@ -84,6 +84,7 @@ func (dba *Orm) GetOrmApi() *OrmApi {
 
 // Fields : select fields
 func (dba *Orm) Table(tab interface{}) IOrm {
+	dba.subQuery = false
 	dba.GetISession().Bind(tab)
 	//dba.table = dba.GetISession().GetTableName()
 	return dba
@@ -91,7 +92,15 @@ func (dba *Orm) Table(tab interface{}) IOrm {
 
 // SubQuery : subquery sentence, args is the bind values
 func (dba *Orm) SubQuery(sql, alias string, args []interface{}) IOrm {
-	dba.GetISession().Bind("(" + sql + ") " + alias)
+	alias = strings.TrimSpace(alias)
+	if fields := strings.Fields(alias); len(fields) > 1 && strings.EqualFold(fields[0], "AS") {
+		alias = strings.TrimSpace(alias[len(fields[0]):])
+	}
+	table := "(" + sql + ")"
+	if alias != "" {
+		table += " " + NewBuilder(dba.GetISession().GetIEngin().GetDriver()).AddFieldQuotes(alias)
+	}
+	dba.GetISession().Bind(table)
 	dba.bindValues = append(dba.bindValues, args...)
 	dba.subQuery = true
 	//fmt.Println(dba.bindValues)
@@ -255,22 +264,22 @@ func (dba *Orm) OrWhere(args ...interface{}) IOrm {
 
 // WhereNull ...
 func (dba *Orm) WhereNull(arg string) IOrm {
-	return dba.Where(arg + " IS NULL")
+	return dba.Where(arg, "is null", nil)
 }
 
 // OrWhereNull ...
 func (dba *Orm) OrWhereNull(arg string) IOrm {
-	return dba.OrWhere(arg + " IS NULL")
+	return dba.OrWhere(arg, "is null", nil)
 }
 
 // WhereNotNull ...
 func (dba *Orm) WhereNotNull(arg string) IOrm {
-	return dba.Where(arg + " IS NOT NULL")
+	return dba.Where(arg, "is not null", nil)
 }
 
 // OrWhereNotNull ...
 func (dba *Orm) OrWhereNotNull(arg string) IOrm {
-	return dba.OrWhere(arg + " IS NOT NULL")
+	return dba.OrWhere(arg, "is not null", nil)
 }
 
 // WhereRegexp ...
@@ -357,7 +366,7 @@ func (dba *Orm) Truncate() (err error) {
 		dba.GetISession().GetIEngin().GetLogger().Error(err.Error())
 		return
 	}
-	_, err = dba.Execute("TRUNCATE " + dba.table)
+	_, err = dba.Execute("TRUNCATE " + NewBuilder(dba.GetISession().GetIEngin().GetDriver()).AddFieldQuotes(dba.table))
 	dba.ResetTable()
 	return
 }
@@ -416,6 +425,7 @@ func (dba *Orm) ResetWithOutNewApi() IOrm {
 
 // ResetTable ...
 func (dba *Orm) ResetTable() IOrm {
+	dba.subQuery = false
 	dba.GetISession().SetIBinder(NewBinder())
 	return dba
 }

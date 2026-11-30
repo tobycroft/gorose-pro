@@ -113,11 +113,23 @@ func (dba *Orm) Get() (result []Data, err error) {
 	return
 }
 
+func (dba *Orm) quoteField(field string) string {
+	return NewBuilder(dba.GetISession().GetIEngin().GetDriver()).AddFieldQuotes(field)
+}
+
+func (dba *Orm) quoteAggregateField(field string) string {
+	field = strings.TrimSpace(field)
+	if fields := strings.Fields(field); len(fields) > 1 && strings.EqualFold(fields[0], "DISTINCT") {
+		return "DISTINCT " + dba.quoteField(strings.TrimSpace(field[len(fields[0]):]))
+	}
+	return dba.quoteField(field)
+}
+
 // Count : select count rows
 func (dba *Orm) Count(args ...string) (int64, error) {
 	fields := "*"
 	if len(args) > 0 {
-		fields = args[0]
+		fields = dba.quoteAggregateField(args[0])
 	}
 	count, err := dba._unionBuild("COUNT", fields)
 	if count == nil {
@@ -181,7 +193,7 @@ func (dba *Orm) Min(min string) (interface{}, error) {
 
 // _unionBuild : build union select real
 func (dba *Orm) _unionBuild(union, field string) (interface{}, error) {
-	fields := union + "(" + field + ") as " + union
+	fields := union + "(" + dba.quoteAggregateField(field) + ") as " + union
 	dba.fields = []string{fields}
 
 	res, err := dba.First()
@@ -338,7 +350,7 @@ func (dba *Orm) Value(field string) (v interface{}, err error) {
 
 // Type is get a row of a field value
 func (dba *Orm) Column(field string) (v []interface{}, err error) {
-	dba.fields = []string{field}
+	dba.fields = []string{dba.quoteField(field)}
 	res, err := dba.Get()
 	if err != nil {
 		return

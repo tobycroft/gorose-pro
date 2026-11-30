@@ -1,6 +1,6 @@
 ---
 title: 安全相关（SQL 注入防护）
-description: 使用参数化查询防止 SQL 注入，Where 与手写 SQL 的安全用法与危险用法。
+description: 参数化查询、标识符引用、原始 SQL 接口边界及升级兼容性说明。
 order: 8
 category: 安全
 ---
@@ -9,46 +9,114 @@ category: 安全
 
 ## 核心原则
 
-Gorose Pro 已默认使用 prepare（参数化查询），正常情况下不会发生注入。风险主要出现在
-**手写 SQL** 或 **不当的 Where 传参** 时。
+Gorose Pro 将 **SQL 值** 与 **SQL 标识符** 分开处理：
 
-## 1. 手写 SQL：必须使用参数占位符
+- 查询值通过 `database/sql` 的占位符和独立参数传入，不能拼接到 SQL 文本中。
+- 表名、字段名不能使用值占位符。MySQL 构造器会对它们加反引号，并转义标识符内部的反引号。
+- 标识符来自用户输入时，仍应使用白名单限定允许的表名、字段名和排序方向。安全引用只能防止突破标识符边界，不能阻止用户访问其权限之外的数据。
 
-**危险（直接拼接参数，会降级为 emulate 模式并导致注入）：**
+库调用的是 `Query`/`Exec`，不承诺固定的 prepare 协议行为；是否由驱动启用服务端预处理取决于驱动和配置。
 
-```go
-db.Query("select * from table where user=" + 参数)
-```
+## 1. 值使用占位符
 
-**安全（使用 `?` 占位符 + 参数）：**
-
-```go
-db.Query("select * from table where user=?", 参数)
-```
-
-> `Query` 签名为 `Query(sqlstring string, args ...interface{}) ([]Data, error)`，
-> 参数应作为可变参数传入，而非拼接到 SQL 字符串中。
-
-## 2. Where 传参：禁止拼接
-
-**危险（字段与值拼接）：**
+**危险：**
 
 ```go
-db.Where("user=" + 参数)
+db.Query("SELECT * FROM users WHERE name=" + name)
 ```
 
-**安全（字段与值分离）：**
+**安全：**
 
 ```go
-db.Where("user", "=", 参数)
-// 或
-db.Where("user", 参数)
+db.Query("SELECT * FROM users WHERE name=?", name)
 ```
+
+结构化查询同样应把值作为参数传入：
+
+```go
+db.Table("users").Where("name", name).First()
+db.Table("users").Where("age", ">", 18).Where("id", []interface{}{1, 2}).Get()
+db.Table("users").Data(gorose.Data{"name": name}).Where("id", id).Update()
+```
+
+`WhereNull`、`WhereNotNull`、`OrWhereNull`、`OrWhereNotNull` 只接收字段名，字段会自动引用：
+
+```go
+db.Table("users").WhereNull("deleted_at").Get()
+```
+
+## 2. 标识符必须可信或白名单化
+
+字段名、map 的键和表名会进入 SQL 标识符位置，不能当作普通绑定值。推荐从固定白名单选择：
+
+```go
+allowedSorts := map[string]string{
+	"newest": "created_at DESC",
+	"oldest": "created_at ASC",
+}
+sort, ok := allowedSorts[userInput]
+if !ok {
+	return errors.New("不支持的排序方式")
+}
+db.Table("users").Order(sort).Get()
+```
+
+结构化 Join 会引用表名、别名和字段：
+
+```go
+db.Table("users").
+	Join("profiles p", "p.uid", "=", "p.user_id").
+	Get()
+```
+
+`Increment`/`Decrement` 的字段必须是合法标识符，步长必须是有限数值，运算符只能是 `+` 或 `-`：
+
+```go
+db.Table("users").Where("id", id).Increment("login_count", 1)
+db.Table("users").Where("id", id).Decrement("credits", "2")
+```
+
+## 3. 以下字符串接口会原样进入 SQL
+
+以下接口用于显式表达 SQL 片段，**只允许传入开发者可控的常量或经过严格白名单的片段**。占位符参数不能保护 SQL 字符串本身：
+
+- `Query`、`Execute` 的 SQL 文本。
+- 单字符串形式的 `Where`、`OrWhere`、`SubWhere` 条件。
+- 字符串形式的 `Data`。
+- `Fields`、`AddFields`、`Order`、`Group`、`Having` 的字符串内容。
+- 单参数 `Join`，以及两参数 `Join` 中的第二个原始 ON 条件。
+- `SubQuery` 的 SQL 主体；其 alias 会被自动引用。
+
+**危险示例：**
+
+```go
+db.Where("name=" + name)
+db.Order(request.Query("order"))
+db.Group(request.Query("group"))
+db.Having("COUNT(*) > " + request.Query("count"))
+db.Join("profiles", "p.uid=" + id)
+```
+
+这些字符串可能包含函数、运算符或完整表达式，框架无法在保留原始 SQL 能力的同时可靠区分“合法表达式”和“注入片段”。不要把请求参数直接传入这些位置。
+
+## 4. 本次安全修复的兼容性说明
+
+升级时注意以下行为变化：
+
+- 非法或复杂的标识符不再原样放行，而是作为一个完整标识符加引号并转义。依赖字段名、表名中夹带 SQL 表达式或额外语句的用法会失效。
+- `Table("users u")`、`Table("users AS u")` 会规范化为 `` `users` AS `u` ``；已加引号的表名和带空格表名仍可使用。
+- 结构化 Join 的表名、别名、字段和关系运算符会被校验；运算符必须在框架支持列表中。
+- `Increment`/`Decrement` 不再接受 SQL 表达式作为步长，只接受整数、浮点数或纯数字字符串；`NaN`、`Inf` 和布尔值会被拒绝。
+- `Count`、`Sum`、`Avg`、`Max`、`Min`、`Column` 的字段参数会作为标识符引用，支持合法限定字段和聚合字段前的 `DISTINCT`；复杂聚合表达式不再作为原始 SQL 放行。
+- 子查询状态在 `Table` 覆盖或 `Reset` 后清除，避免复用 ORM 时把普通表名误当作原始子查询 SQL。
+- `Truncate` 会引用表名；子查询 alias 和 savepoint 名称也会引用。
+- PostgreSQL 的标识符由失败放行改为安全引用。
+
+如需保留原始 SQL 表达式，请将其视为开发者编写的可信 SQL，并通过参数绑定传入所有外部值。
 
 ## 小结
 
-安全无小事，请始终使用参数化查询。数据库层面的安全要点即上述内容，
-其他安全细节可参考 ThinkPHP 安全说明。
+安全使用顺序是：优先结构化 API，值使用绑定参数，标识符使用白名单，原始 SQL 片段仅使用可信常量。
 
 ## 目录
 

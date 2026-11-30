@@ -41,8 +41,8 @@
 - [x] **嵌套事务**：支持跨模块调用时的多级回退
 - [x] **复杂 Where / OrWhere**：支持复杂场景下的 `AND` / `OR` 条件组合
 - [x] **聚合分页修复**：`CountGroup` 与 `GroupBy` 配合时返回正确行数
-- [x] **SubQuery**：安全链式参数化查询，生成 `FROM (subquery)` 语句
-- [x] **SubWhere**：安全链式参数化子查询，生成 `WHERE field IN/=/LIKE ... (subquery)`
+- [x] **SubQuery**：子查询值支持参数绑定，alias 自动安全引用，生成 `FROM (subquery)` 语句
+- [x] **SubWhere**：子查询值支持参数绑定，生成 `WHERE field IN/=/LIKE ... (subquery)`
 - [x] **PaginatorWG**：高性能多线程分页器，详见[性能说明](./doc/performance/PaginatorWG.md)
 - [x] **Replace()**：Oracle 数据库支持 `Replace()` 方法
 - [x] **DataStruct**：避免 `[]Struct` 场景下默认字段导致的 `NULL` 插入或字段丢失
@@ -120,8 +120,8 @@ require github.com/tobycroft/gorose-pro v1.18.1
 ### 事务与子查询
 
 - *[支付场景下的复杂嵌套事务](../../wiki/支付环境下复杂的嵌套事务)
-- *[SubQuery 防注入 FROM 子查询](../../wiki/SubQuery安全子查询)
-- *[SubWhere 防注入 WHERE 子查询](../../wiki/SubWhere安全子查询)
+- *[SubQuery 参数化 FROM 子查询](../../wiki/SubQuery安全子查询)
+- *[SubWhere 参数化 WHERE 子查询](../../wiki/SubWhere安全子查询)
 
 ### Struct 与性能
 

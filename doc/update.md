@@ -76,6 +76,8 @@ func (self *Interface) Api_update(group_id, user_id, balance interface{}) bool {
 
 ## 3. Increment / Decrement
 
+> 字段名必须是合法标识符；步长只接受有限数值或纯数字字符串，不能传入 SQL 表达式。运算符只允许 `+` 或 `-`。
+
 递增（增量可自定义或传入）：
 
 ```go

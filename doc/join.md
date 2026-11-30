@@ -7,6 +7,8 @@ category: 进阶
 
 # Join 方法
 
+> 单参数 Join 和两参数 Join 的第二个 ON 字符串属于原始 SQL，只能使用开发者可控的常量或严格白名单内容。需要引用动态字段时，优先使用三参数 `Join(table, leftField, rightField)` 或四参数结构化形式，不要拼接请求参数。
+
 ## 示例
 
 ```go

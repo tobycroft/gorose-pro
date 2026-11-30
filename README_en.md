@@ -43,8 +43,8 @@
 - [x] **Nested transactions**: multi-level rollback across module boundaries
 - [x] **Complex Where / OrWhere**: reliable `AND` / `OR` grouping for complex conditions
 - [x] **Correct aggregate pagination**: `CountGroup` returns the correct row count with `GroupBy`
-- [x] **SubQuery**: safe, chainable, parameterized `FROM (subquery)` queries
-- [x] **SubWhere**: safe, chainable, parameterized `WHERE field IN/=/LIKE ... (subquery)` queries
+- [x] **SubQuery**: parameter binding for subquery values, safely quoted aliases, and chainable `FROM (subquery)` queries
+- [x] **SubWhere**: parameter binding for subquery values in `WHERE field IN/=/LIKE ... (subquery)` queries
 - [x] **PaginatorWG**: high-performance multithreaded paginator, see [performance notes](./doc/performance/PaginatorWG.md)
 - [x] **Replace()**: Oracle support for the `Replace()` method
 - [x] **DataStruct**: prevents `NULL` inserts or missing columns caused by default values in `[]Struct`
@@ -122,8 +122,8 @@ require github.com/tobycroft/gorose-pro v1.18.1
 ### Transactions & subqueries
 
 - *[Complex nested transactions in payment scenarios](../../wiki/支付环境下复杂的嵌套事务)
-- *[SubQuery: injection-safe FROM subquery](../../wiki/SubQuery安全子查询)
-- *[SubWhere: injection-safe WHERE subquery](../../wiki/SubWhere安全子查询)
+- *[SubQuery: parameterized FROM subquery](../../wiki/SubQuery安全子查询)
+- *[SubWhere: parameterized WHERE subquery](../../wiki/SubWhere安全子查询)
 
 ### Structs & performance
 
