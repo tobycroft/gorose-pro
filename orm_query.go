@@ -2,6 +2,7 @@ package gorose
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"strings"
@@ -480,28 +481,50 @@ func (dba *Orm) ChunkWG(onetime_exec_thread int, limit int, callback func([]Data
 		// 每个协程使用独立的 Orm 实例查询, 避免并发读写同一个 Orm/Session 的数据竞争;
 		// 各协程结果写入 results 中自己的下标, 主协程在 wg.Wait() 之后统一读取, 无竞态
 		var wg sync.WaitGroup
+		var errMu sync.Mutex
+		var firstErr error
+		recordErr := func(e error) {
+			if e == nil {
+				return
+			}
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = e
+			}
+			errMu.Unlock()
+		}
 		results := make([]bool, len(pages))
 		for idx, pg := range pages {
 			wg.Add(1)
 			go func(sql string, arg []interface{}, cont *bool) {
 				defer wg.Done()
+				defer func() {
+					if p := recover(); p != nil {
+						recordErr(fmt.Errorf("ChunkWG 协程 panic: %v", p))
+					}
+				}()
 				db := NewOrm(dba.GetISession().GetIEngin())
 				db.GetIBinder().SetBindType(OBJECT_STRING)
 				_result, _err := db.Query(sql, arg...)
 				if _err != nil {
 					dba.GetISession().GetIEngin().GetLogger().Error(_err.Error())
+					recordErr(_err)
 					return
 				}
 				if len(_result) < 1 {
 					return
 				}
 				if _err = callback(_result); _err != nil {
+					recordErr(_err)
 					return
 				}
 				*cont = true
 			}(pg.sql, pg.args, &results[idx])
 		}
 		wg.Wait()
+		if firstErr != nil {
+			return firstErr
+		}
 		for _, cont := range results {
 			if !cont {
 				continue_run = false
@@ -515,58 +538,61 @@ func (dba *Orm) ChunkWG(onetime_exec_thread int, limit int, callback func([]Data
 // ChunkStruct : 同Chunk,只不过不用返回map, 而是绑定数据到传入的对象上
 // 这里一定要传入绑定struct
 func (dba *Orm) ChunkStruct(limit int, callback func() error) (err error) {
-	var page = 0
-	//var tableName = dba.GetISession().GetIBinder().GetBindName()
-	// 先执行一条看看是否报错, 同时设置指定的limit, offset
-	err = dba.Limit(limit).Offset(page * limit).Select()
-	if err != nil {
-		return
+	origin := dba.GetIBinder().GetBindOrigin()
+	if origin == nil {
+		return errors.New("ChunkStruct 需要先绑定对象, 例如 db.Table(&user{}) 或 db.Table(&[]User{})")
 	}
+	// 单对象绑定一次只能承载一行, 按 1 条一页处理, 与 Select() 的行为保持一致
+	pageLimit := limit
 	switch dba.GetIBinder().GetBindType() {
 	case OBJECT_STRUCT, OBJECT_MAP, OBJECT_MAP_T:
-		var ibinder = dba.GetIBinder()
-		var result = ibinder.GetBindResult()
-		for result != nil {
-			if err = callback(); err != nil {
-				break
-			}
-			page++
-			// 清空结果
-			//result = nil
-			var rfRes = reflect.ValueOf(result)
-			rfRes.Set(reflect.Zero(rfRes.Type()))
-			// 清理绑定数据, 进行下一次操作, 因为绑定数据是每一次执行的时候都会解析并保存的
-			// 而第二次以后执行的, 都会再次解析并保存, 数据结构是slice, 故会累积起来
-			dba.ClearBindValues()
-			_ = dba.Table(ibinder.GetBindOrigin()).Offset(page * limit).Select()
-			result = dba.GetIBinder().GetBindResultSlice()
+		pageLimit = 1
+	}
+
+	for page := 0; ; page++ {
+		dba.ClearBindValues()
+		dba.Table(origin).Limit(pageLimit).Offset(page * pageLimit)
+		sqlStr, args, buildErr := dba.BuildSql()
+		if buildErr != nil {
+			return buildErr
 		}
-	case OBJECT_STRUCT_SLICE, OBJECT_MAP_SLICE, OBJECT_MAP_SLICE_T:
-		var ibinder = dba.GetIBinder()
-		var result = ibinder.GetBindResultSlice()
-		for result.Interface() != nil {
-			if err = callback(); err != nil {
-				break
+		// BuildSql 会把 binder 重置成空 binder, 必须按原始对象重新绑定,
+		// 否则查询结果不会写回调用方传入的对象
+		dba.GetISession().Bind(origin)
+		ibinder := dba.GetIBinder()
+		// 清空上一批结果, 避免多次扫描往 slice 里累积;
+		// 同时保存快照, 最后一轮没有数据时把调用方的 slice 还原
+		var snapshot reflect.Value
+		if slice := ibinder.GetBindResultSlice(); slice.IsValid() && slice.CanSet() && slice.Kind() == reflect.Slice {
+			snapshot = reflect.MakeSlice(slice.Type(), slice.Len(), slice.Len())
+			reflect.Copy(snapshot, slice)
+			slice.Set(slice.Slice(0, 0))
+		}
+		if _, queryErr := dba.GetISession().Query(sqlStr, args...); queryErr != nil {
+			return queryErr
+		}
+		if ibinder.GetBindRowCount() == 0 {
+			if snapshot.IsValid() {
+				ibinder.GetBindResultSlice().Set(snapshot)
 			}
-			page++
-			// 清空结果
-			result.Set(result.Slice(0, 0))
-			// 清理绑定数据, 进行下一次操作, 因为绑定数据是每一次执行的时候都会解析并保存的
-			// 而第二次以后执行的, 都会再次解析并保存, 数据结构是slice, 故会累积起来
-			dba.ClearBindValues()
-			_ = dba.Table(ibinder.GetBindOrigin()).Offset(page * limit).Select()
-			result = dba.GetIBinder().GetBindResultSlice()
+			return nil
+		}
+		if err = callback(); err != nil {
+			return err
 		}
 	}
-	return
 }
+
+// loopMaxRounds Loop 的最大轮数。
+// Loop 的设计是反复取前 limit 条, 依赖回调把已处理的数据消除掉;
+// 回调没做到时会无限循环并持续压库, 这里兜底。
+const loopMaxRounds = 100000
 
 // Loop : 同chunk, 不过, 这个是循环的取前limit条数据, 为什么是循环取这些数据呢
 // 因为, 我们考虑到一种情况, 那就是where条件如果刚好是要修改的值,
 // 那么最后的修改结果因为offset的原因, 只会修改一半, 比如:
 // DB().Where("age", 18) ===> DB().Data(gorose.Data{"age":19}).Where().Update()
 func (dba *Orm) Loop(limit int, callback func([]Data) error) (err error) {
-	var page = 0
 	var tabname = dba.GetISession().GetIBinder().GetBindName()
 	prefix := dba.GetISession().GetIBinder().GetBindPrefix()
 	tabname2 := strings.TrimPrefix(tabname, prefix)
@@ -575,14 +601,18 @@ func (dba *Orm) Loop(limit int, callback func([]Data) error) (err error) {
 	if err != nil {
 		return
 	}
-	for len(result) > 0 {
+	for round := 0; len(result) > 0; round++ {
+		if round >= loopMaxRounds {
+			return errors.New("Loop 超过最大轮数, 回调可能没有消除已处理的数据")
+		}
 		if err = callback(result); err != nil {
 			break
 		}
-		page++
 		// 同chunk
 		dba.ClearBindValues()
-		result, _ = dba.Get()
+		if result, err = dba.Get(); err != nil {
+			return
+		}
 	}
 	return
 }
@@ -792,22 +822,49 @@ func (dba *Orm) PaginatorWG(page ...int) (res Paginate, err error) {
 	}
 	dbCount.fields = new_fields
 	dbCount.where = where
+	// join/group/having/distinct 会影响总数, 必须一起复制; 计数不需要排序和分页
+	dbCount.join = dba.join
+	dbCount.group = dba.group
+	dbCount.having = dba.having
+	dbCount.distinct = dba.distinct
+	dbCount.order = ""
+	dbCount.limit = 0
+	dbCount.offset = 0
 
-	var count int64
-	var err2 error
 	var wg sync.WaitGroup
+	var dataResult struct {
+		data []Data
+		err  error
+	}
+	var countResult struct {
+		count int64
+		err   error
+	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		// 执行查询
-		resData, err1 = dba.Query(sqlStr, args...)
+		defer func() {
+			if p := recover(); p != nil {
+				dataResult.err = fmt.Errorf("PaginatorWG 查询协程 panic: %v", p)
+			}
+		}()
+		dataResult.data, dataResult.err = dba.Query(sqlStr, args...)
 	}()
 	go func() {
 		defer wg.Done()
-		count, err2 = dbCount.Counts()
+		defer func() {
+			if p := recover(); p != nil {
+				countResult.err = fmt.Errorf("PaginatorWG 计数协程 panic: %v", p)
+			}
+		}()
+		countResult.count, countResult.err = dbCount.Counts()
 	}()
 
 	wg.Wait()
+	resData = dataResult.data
+	err1 = dataResult.err
+	count := countResult.count
+	err2 := countResult.err
 	if err1 != nil {
 		err = err1
 		return

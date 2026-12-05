@@ -105,11 +105,18 @@ func (b *BuilderDefault) BuildQuery() (sqlStr string, args []interface{}, err er
 		}
 	}
 	//fmt.Println("kggs3", args)
-	// 向量距离排序(OrderVector), 与 Order() 合并
-	orderStr := ""
-	if b.IOrm.GetOrder() != "" {
-		orderStr = " ORDER BY " + b.IOrm.GetOrder()
+	// 原始片段先做注入边界校验, 校验失败直接返回错误
+	if err = validateSQLFragments(
+		"fields", strings.Join(b.IOrm.GetFields(), ","),
+		"group", b.IOrm.GetGroup(),
+		"having", b.IOrm.GetHaving(),
+		"order", b.IOrm.GetOrder(),
+	); err != nil {
+		b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
+		return
 	}
+	// 向量距离排序(OrderVector), 与 Order() 合并
+	orderStr := b.BuildOrder()
 	vectorOrder, err := b.buildVectorOrders()
 	if err != nil {
 		b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
@@ -303,13 +310,25 @@ func (b *BuilderDefault) parseData(operType string, data []map[string]interface{
 	if len(data) == 0 {
 		return "", "", ""
 	}
+	// 构造过程会补入向量字段并改写序列化值, 必须复制 map,
+	// 否则调用方持有的原始 Data 会被污染, 同一对象二次 Insert 带上多余字段
+	original := data
+	data = make([]map[string]interface{}, len(original))
+	for i, item := range original {
+		if item == nil {
+			data[i] = make(map[string]interface{})
+			continue
+		}
+		cloned := make(map[string]interface{}, len(item))
+		for k, v := range item {
+			cloned[k] = v
+		}
+		data[i] = cloned
+	}
 
 	// 注入延迟合并的向量字段(VecData 作用在 struct/slice 数据上时)
 	if vd := b.IOrm.GetVectorData(); len(vd) > 0 {
 		for i := range data {
-			if data[i] == nil {
-				data[i] = make(map[string]interface{})
-			}
 			for k, v := range vd {
 				if _, exists := data[i][k]; !exists {
 					data[i][k] = v
@@ -339,8 +358,8 @@ func (b *BuilderDefault) parseData(operType string, data []map[string]interface{
 					// 放入占位符
 					insertValuesSub = append(insertValuesSub, placeholder)
 				}
-				// 保存真正的值为null
-				b.SetBindValues("null")
+				// 保存真正的 SQL NULL, 不能写入字面量字符串 "null"
+				b.SetBindValues(nil)
 			} else {
 				// 向量类型: 按驱动序列化(如 mysql 需要 STRING_TO_VECTOR 包裹)
 				if vi, ok := item[key].(VectorValue); ok {
@@ -408,7 +427,10 @@ func (b *BuilderDefault) BuildJoin() (s string, err error) {
 					return "", errors.New("join table is nil")
 				}
 				if tn := rl.MethodByName("TableName"); tn.IsValid() {
-					args[0] = tn.Call(nil)[0].String()
+					mt := tn.Type()
+					if mt.NumIn() == 0 && mt.NumOut() == 1 && mt.Out(0).Kind() == reflect.String {
+						args[0] = tn.Call(nil)[0].String()
+					}
 				}
 			}
 		}
@@ -468,10 +490,27 @@ func (b *BuilderDefault) BuildDistinct() (dis string) {
 
 // BuildFields ...
 func (b *BuilderDefault) BuildFields() string {
-	if len(b.IOrm.GetFields()) == 0 {
+	fields := b.IOrm.GetFields()
+	if len(fields) == 0 {
 		return "*"
 	}
-	return strings.Join(b.IOrm.GetFields(), ",")
+	parts := make([]string, 0, len(fields))
+	for _, field := range fields {
+		for _, item := range splitTopLevel(field, ',') {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			if isPlainIdentifier(item) {
+				item = b.current.AddFieldQuotes(item)
+			}
+			parts = append(parts, item)
+		}
+	}
+	if len(parts) == 0 {
+		return "*"
+	}
+	return strings.Join(parts, ",")
 }
 
 // BuildTable ...
@@ -481,7 +520,19 @@ func (b *BuilderDefault) BuildTable() string {
 
 // BuildGroup ...
 func (b *BuilderDefault) BuildGroup() string {
-	return If(b.IOrm.GetGroup() == "", "", " GROUP BY "+b.IOrm.GetGroup()).(string)
+	group := b.IOrm.GetGroup()
+	if group == "" {
+		return ""
+	}
+	items := splitTopLevel(group, ',')
+	for i, item := range items {
+		item = strings.TrimSpace(item)
+		if isPlainIdentifier(item) {
+			item = b.current.AddFieldQuotes(item)
+		}
+		items[i] = item
+	}
+	return " GROUP BY " + strings.Join(items, ",")
 }
 
 // BuildHaving ...
@@ -491,7 +542,41 @@ func (b *BuilderDefault) BuildHaving() string {
 
 // BuildOrder ...
 func (b *BuilderDefault) BuildOrder() string {
-	return If(b.IOrm.GetOrder() == "", "", " ORDER BY "+b.IOrm.GetOrder()).(string)
+	order := b.IOrm.GetOrder()
+	if order == "" {
+		return ""
+	}
+	items := splitTopLevel(order, ',')
+	for i, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		tokens := strings.Fields(item)
+		if len(tokens) > 1 {
+			direction := strings.ToLower(tokens[len(tokens)-1])
+			if direction != "asc" && direction != "desc" || len(tokens) > 2 {
+				// 方向不在白名单或字段含空格: 整体作为标识符引用, 阻断注入
+				items[i] = b.current.AddFieldQuotes(item)
+				continue
+			}
+			field := strings.Join(tokens[:len(tokens)-1], " ")
+			if isPlainIdentifier(field) {
+				field = b.current.AddFieldQuotes(field)
+			} else if err := validateSQLFragment("order field", field); err != nil {
+				items[i] = b.current.AddFieldQuotes(item)
+				continue
+			}
+			items[i] = field + " " + strings.ToUpper(direction)
+			continue
+		}
+		if isPlainIdentifier(item) {
+			items[i] = b.current.AddFieldQuotes(item)
+		} else if err := validateSQLFragment("order", item); err != nil {
+			items[i] = b.current.AddFieldQuotes(item)
+		}
+	}
+	return " ORDER BY " + strings.Join(items, ",")
 }
 
 // BuildLimit ...

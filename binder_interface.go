@@ -24,5 +24,7 @@ type IBinder interface {
 	ResetBindResultSlice()
 	SetBindAll(arg []Data)
 	GetBindAll() []Data
+	SetBindRowCount(arg int)
+	GetBindRowCount() int
 	ResetBinder()
 }

@@ -192,7 +192,16 @@ func (dba *Orm) Offset(offset int) IOrm {
 
 // Page : select page
 func (dba *Orm) Page(page int) IOrm {
-	dba.offset = (page - 1) * dba.GetLimit()
+	limit := dba.GetLimit()
+	if limit <= 0 {
+		// 与 Paginate 的默认每页条数保持一致, 否则 offset 恒为 0
+		limit = 15
+		dba.limit = limit
+	}
+	if page < 1 {
+		page = 1
+	}
+	dba.offset = (page - 1) * limit
 	return dba
 }
 

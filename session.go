@@ -23,10 +23,12 @@ type Session struct {
 	lastInsertId int64
 	sqlLogs      []string
 	lastSql      string
-	union        interface{}
-	transaction  bool
-	tx_index     int64
-	err          error
+	// logSql 是写入日志文件的 SQL, 只含语句骨架不含绑定值, 避免敏感数据落盘
+	logSql      string
+	union       interface{}
+	transaction bool
+	tx_index    int64
+	err         error
 }
 
 var _ ISession = (*Session)(nil)
@@ -47,9 +49,14 @@ func NewSession(e IEngin) *Session {
 	return s
 }
 
+// Close 释放 session 自有的资源。
+// master/slave 是 Engin 持有的全进程共享连接池, 这里绝不能关闭,
+// 否则同进程内其他 session 会立刻报 sql: database is closed。
+// 需要关闭连接池时, 请在进程退出前调用 Engin.Close()。
 func (s *Session) Close() {
-	s.master.Close()
-	s.slave.Close()
+	if s.tx != nil {
+		_ = s.rollbackAll()
+	}
 }
 
 // GetIEngin 获取engin
@@ -78,9 +85,11 @@ func (s *Session) GetErr() error {
 	return s.err
 }
 
-// GetBinder 获取绑定对象
+// SetIBinder 装入新的 binder, 同时清空上一次绑定解析遗留的错误,
+// 否则一次解析失败会让该 session 后续所有查询永久返回同一个错误
 func (s *Session) SetIBinder(ib IBinder) {
 	s.IBinder = ib
+	s.err = nil
 }
 
 // GetBinder 获取绑定对象
@@ -104,18 +113,37 @@ func (s *Session) GetTableName() (string, error) {
 
 // Begin ...
 func (s *Session) Begin() (err error) {
-	s.SetTransaction(true)
 	if s.tx == nil {
-		s.tx, err = s.master.Begin()
-	} else {
-		num := atomic.AddInt64(&s.tx_index, 1)
-		err = s.SavePoint("sp_" + strconv.FormatInt(num, 10))
-		if err != nil {
-			s.GetIEngin().GetLogger().Error(err.Error())
-			return
-		} else {
+		if s.master == nil {
+			return errors.New("没有可用的主库连接, 无法开启事务")
 		}
+		s.tx, err = s.master.Begin()
+		if err != nil {
+			return
+		}
+		// 事务标志必须在 Begin 成功后才置位, 否则失败后残留的标志
+		// 会让后续语句被追加 for update / lock in share mode
+		s.SetTransaction(true)
+		return
 	}
+	num := atomic.AddInt64(&s.tx_index, 1)
+	if err = s.SavePoint("sp_" + strconv.FormatInt(num, 10)); err != nil {
+		// savepoint 建立失败, 计数回退, 避免外层 Commit 只递减计数而不真正提交
+		atomic.AddInt64(&s.tx_index, -1)
+		s.GetIEngin().GetLogger().Error(err.Error())
+	}
+	return
+}
+
+// rollbackAll 无论嵌套了多少层, 直接回滚整个事务并把计数归零
+func (s *Session) rollbackAll() (err error) {
+	atomic.StoreInt64(&s.tx_index, beginStatus)
+	s.SetTransaction(false)
+	if s.tx == nil {
+		return nil
+	}
+	err = s.tx.Rollback()
+	s.tx = nil
 	return
 }
 
@@ -130,11 +158,14 @@ func (s *Session) Rollback() (err error) {
 			num := atomic.LoadInt64(&s.tx_index)
 			err = s.RollbackTo("sp_" + strconv.FormatInt(num, 10))
 			if err != nil {
+				// savepoint 回滚失败说明事务已不可信, 整个回滚并归零计数。
+				// 若只 return 而不归零, 外层 Commit 会走"只递减计数"的分支,
+				// 返回 nil 但数据其实没提交, 造成静默丢提交
 				s.GetIEngin().GetLogger().Error(err.Error())
+				_ = s.rollbackAll()
 				return
-			} else {
-				atomic.AddInt64(&s.tx_index, -1)
 			}
+			atomic.AddInt64(&s.tx_index, -1)
 		}
 	}
 	return
@@ -171,6 +202,10 @@ func (s *Session) Commit() (err error) {
 		if atomic.LoadInt64(&s.tx_index) == beginStatus {
 			s.SetTransaction(false)
 			err = s.tx.Commit()
+			if err != nil {
+				// 提交失败后必须显式回滚, 否则事务悬挂, 连接被永久占用
+				_ = s.tx.Rollback()
+			}
 			s.tx = nil
 		} else {
 			atomic.AddInt64(&s.tx_index, -1)
@@ -188,6 +223,13 @@ func (s *Session) Transaction(closers ...func(ses ISession) error) (err error) {
 		s.GetIEngin().GetLogger().Error(err.Error())
 		return err
 	}
+	// closer 内 panic 时必须回滚, 否则事务悬挂直到进程重启
+	defer func() {
+		if p := recover(); p != nil {
+			_ = s.rollbackAll()
+			panic(p)
+		}
+	}()
 
 	for _, closer := range closers {
 		err = closer(s)
@@ -214,14 +256,21 @@ func (s *Session) Query(sqlstring string, args ...interface{}) (result []Data, e
 	// 记录sqlLog: 惰性格式化, 仅在启用 SQL 日志或慢查询日志时才格式化, 避免高频小查询的无效开销
 	if s.GetIEngin().GetLogger().EnableSqlLog() || s.GetIEngin().GetLogger().EnableSlowLog() > 0 {
 		s.lastSql = fmt.Sprint(sqlstring, ", ", args)
+		s.logSql = sqlstring
 	} else {
 		s.lastSql = ""
+		s.logSql = ""
 	}
 
 	// 直接执行查询, 避免 Prepare+Close 带来的额外网络往返
 	var rows *sql.Rows
 	// 如果是事务, 则从主库中读写
 	if s.tx == nil {
+		if s.slave == nil {
+			err = errors.New("没有可用的查询连接")
+			s.GetIEngin().GetLogger().Error(err.Error())
+			return
+		}
 		rows, err = s.slave.Query(sqlstring, args...)
 	} else {
 		rows, err = s.tx.Query(sqlstring, args...)
@@ -249,11 +298,8 @@ func (s *Session) Query(sqlstring string, args ...interface{}) (result []Data, e
 	//})
 
 	timeduration := time.Since(start)
-	//if timeduration.Seconds() > 1 {
-	s.GetIEngin().GetLogger().Slow(s.LastSql(), timeduration)
-	//} else {
-	s.GetIEngin().GetLogger().Sql(s.LastSql(), timeduration)
-	//}
+	s.GetIEngin().GetLogger().Slow(s.logSql, timeduration)
+	s.GetIEngin().GetLogger().Sql(s.logSql, timeduration)
 
 	result = s.GetIBinder().GetBindAll()
 	return
@@ -274,8 +320,10 @@ func (s *Session) Execute(sqlstring string, args ...interface{}) (rowsAffected i
 	// 记录sqlLog: 惰性格式化, 仅在启用 SQL 日志或慢查询日志时才格式化, 避免高频小查询的无效开销
 	if s.GetIEngin().GetLogger().EnableSqlLog() || s.GetIEngin().GetLogger().EnableSlowLog() > 0 {
 		s.lastSql = fmt.Sprint(sqlstring, ", ", args)
+		s.logSql = sqlstring
 	} else {
 		s.lastSql = ""
+		s.logSql = ""
 	}
 
 	trimmedSQL := strings.TrimSpace(sqlstring)
@@ -294,6 +342,11 @@ func (s *Session) Execute(sqlstring string, args ...interface{}) (rowsAffected i
 	// 直接执行, 避免 Prepare+Close 带来的额外网络往返
 	var result sql.Result
 	if s.tx == nil {
+		if s.master == nil {
+			err = errors.New("没有可用的主库连接")
+			s.GetIEngin().GetLogger().Error(err.Error())
+			return
+		}
 		result, err = s.master.Exec(sqlstring, args...)
 	} else {
 		result, err = s.tx.Exec(sqlstring, args...)
@@ -316,13 +369,11 @@ func (s *Session) Execute(sqlstring string, args ...interface{}) (rowsAffected i
 	// get rows affected
 	rowsAffected, err = result.RowsAffected()
 	timeduration := time.Since(start)
-	//}, func(duration time.Duration) {
 	if timeduration.Seconds() > 1 {
-		s.GetIEngin().GetLogger().Slow(s.LastSql(), timeduration)
+		s.GetIEngin().GetLogger().Slow(s.logSql, timeduration)
 	} else {
-		s.GetIEngin().GetLogger().Sql(s.LastSql(), timeduration)
+		s.GetIEngin().GetLogger().Sql(s.logSql, timeduration)
 	}
-	//})
 	return
 }
 
@@ -364,6 +415,8 @@ func (s *Session) scan(rows *sql.Rows) (err error) {
 //}
 
 func (s *Session) scanMapAll(rows *sql.Rows) (err error) {
+	rowCount := 0
+	defer func() { s.GetIBinder().SetBindRowCount(rowCount) }()
 	// 获取查询的所有字段
 	columns, err := rows.Columns()
 	if err != nil {
@@ -398,6 +451,7 @@ func (s *Session) scanMapAll(rows *sql.Rows) (err error) {
 		if err = rows.Scan(scanArgs...); err != nil {
 			return
 		}
+		rowCount++
 
 		// union 操作: 直接取第一列的值返回
 		if s.GetUnion() != nil {
@@ -479,16 +533,11 @@ func (s *Session) scanMapAll(rows *sql.Rows) (err error) {
 // dst should be a pointer to a slice of the appropriate type.
 // The new results will be appended to any existing data in dst.
 func (s *Session) scanStructAll(rows *sql.Rows) error {
-	// check if there is data waiting
-	//if !rows.Next() {
-	//	if err := rows.Err(); err != nil {
-	//		s.GetIEngin().GetLogger().Error(err.Error())
-	//		return err
-	//	}
-	//	return sql.ErrNoRows
-	//}
+	rowCount := 0
+	defer func() { s.GetIBinder().SetBindRowCount(rowCount) }()
 	var sfs = structForScan(s.GetBindResult())
 	for rows.Next() {
+		rowCount++
 		if s.GetUnion() != nil {
 			var union interface{}
 			err := rows.Scan(&union)
@@ -521,6 +570,8 @@ func (s *Session) scanStructAll(rows *sql.Rows) error {
 }
 
 func (s *Session) scanAll(rows *sql.Rows) (err error) {
+	rowCount := 0
+	defer func() { s.GetIBinder().SetBindRowCount(rowCount) }()
 	var columns []string
 	// 获取查询的所有字段
 	if columns, err = rows.Columns(); err != nil {
@@ -541,6 +592,7 @@ func (s *Session) scanAll(rows *sql.Rows) (err error) {
 		if err = rows.Scan(scanArgs...); err != nil {
 			return
 		}
+		rowCount++
 
 		// 定义预设的绑定对象, 按列数预估容量
 		var resultTmp = make(Data, count)

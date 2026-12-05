@@ -78,7 +78,7 @@ db.Table("users").Where("id", id).Decrement("credits", "2")
 
 ## 3. 以下字符串接口会原样进入 SQL
 
-以下接口用于显式表达 SQL 片段，**只允许传入开发者可控的常量或经过严格白名单的片段**。占位符参数不能保护 SQL 字符串本身：
+以下接口用于显式表达 SQL 片段，**只允许传入开发者可控的常量或经过严格白名单的片段**。占位符参数不能保护 SQL 字符串本身。`BuildSql` 会对这些片段做注入边界校验：注释、分号、反斜杠、不匹配的括号和堆叠语句关键字会直接报错；`Fields`、`Group`、`Order` 中可识别的字段名会自动加引号，`Order` 方向只接受 `asc`/`desc`：
 
 - `Query`、`Execute` 的 SQL 文本。
 - 单字符串形式的 `Where`、`OrWhere`、`SubWhere` 条件。
@@ -111,8 +111,12 @@ db.Join("profiles", "p.uid=" + id)
 - 子查询状态在 `Table` 覆盖或 `Reset` 后清除，避免复用 ORM 时把普通表名误当作原始子查询 SQL。
 - `Truncate` 会引用表名；子查询 alias 和 savepoint 名称也会引用。
 - PostgreSQL 的标识符由失败放行改为安全引用。
+- Oracle 改用双引号引用标识符，MSSQL 改用方括号并转义 `]`；`Fields`/`Group` 中的简单字段名和 `Order` 的方向会被规范化，例如 `Order("uid desc")` 生成 ``ORDER BY `uid` DESC``。
+- `Data` 中的 `nil` 绑定为真正的 SQL `NULL`，不再是字面量字符串 `"null"`。
+- SQL/慢查询日志只写语句骨架（不含绑定参数），日志文件权限为 0600，超过 32MiB 轮转为 `.1`，日志目录拒绝 `..` 路径穿越；进程退出前可调用 `Engin.Close()` 释放连接池和日志句柄。
+- 若需防止已公开漏洞的自动升级 PR，还需在 GitHub 仓库设置中开启 Dependabot security updates；workflow 文件本身不能启用该开关。
 
-如需保留原始 SQL 表达式，请将其视为开发者编写的可信 SQL，并通过参数绑定传入所有外部值。
+如需保留原始 SQL 表达式，请将其视为开发者编写的可信 SQL，并通过参数绑定传入所有外部值。不可信输入必须先走字段名/排序方向白名单，不能依赖引用转义来放行。
 
 ## 小结
 

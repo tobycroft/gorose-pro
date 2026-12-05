@@ -13,12 +13,19 @@ type BuilderMsSql struct {
 }
 
 // sqlstr := fmt.Sprintf("SELECT %s%s FROM %s%s%s%s%s%s%s%s",
-//		distinct, fields, table, join, where, group, having, order, limit, offset)
+//
+//	distinct, fields, table, join, where, group, having, order, limit, offset)
+//
 // select {distinct} {fields} from {table} {join} {where} {group} {having} {order} {limit} {offset}
 // {execute} {table} {data} {where}
 func init() {
 	var builder = &BuilderMsSql{driver: DriverMsSql}
 	NewBuilderDriver().Register(DriverMsSql, builder)
+}
+
+// AddFieldQuotes MSSQL 使用方括号引用标识符, 不能沿用默认的反引号
+func (b *BuilderMsSql) AddFieldQuotes(field string) string {
+	return quoteBracketIdentifier(field)
 }
 
 // NewBuilderMsSql ...

@@ -24,13 +24,13 @@ func structForScan(u interface{}) []interface{} {
 	v := make([]interface{}, 0)
 	for i := 0; i < val.NumField(); i++ {
 		valueField := val.Field(i)
-		if val.Type().Field(i).Tag.Get(getTagname()) != getIgnorename() {
-			if valueField.CanAddr() {
-				v = append(v, valueField.Addr().Interface())
-			} else {
-				//v[i] = valueField
-				v = append(v, valueField)
-			}
+		fieldType := val.Type().Field(i)
+		// 未导出字段无法作为扫描目标, 强行取地址会 panic; 同时保持与 getTagName 的字段顺序一致
+		if fieldType.PkgPath != "" || fieldType.Tag.Get(getTagname()) == getIgnorename() {
+			continue
+		}
+		if valueField.CanAddr() && valueField.CanInterface() {
+			v = append(v, valueField.Addr().Interface())
 		}
 	}
 	return v
@@ -40,9 +40,21 @@ func structForScan(u interface{}) []interface{} {
 func StructToMap(obj interface{}) map[string]interface{} {
 	ty := reflect.TypeOf(obj)
 	v := reflect.ValueOf(obj)
+	if ty == nil {
+		return map[string]interface{}{}
+	}
+	if ty.Kind() == reflect.Ptr {
+		ty, v = ty.Elem(), v.Elem()
+	}
+	if ty.Kind() != reflect.Struct {
+		return map[string]interface{}{}
+	}
 
 	var data = make(map[string]interface{})
 	for i := 0; i < ty.NumField(); i++ {
+		if ty.Field(i).PkgPath != "" || !v.Field(i).CanInterface() {
+			continue
+		}
 		data[ty.Field(i).Name] = v.Field(i).Interface()
 	}
 	return data
@@ -82,6 +94,10 @@ func getTagName(structName interface{}, tagstr string) []string {
 	ignoreName := getIgnorename()
 	result := make([]string, 0, fieldNum)
 	for i := 0; i < fieldNum; i++ {
+		// 未导出字段不作为查询列, 与 structForScan 保持一致
+		if tag.Field(i).PkgPath != "" {
+			continue
+		}
 		// tag 名字
 		tagName := tag.Field(i).Tag.Get(tagstr)
 		if tagName != ignoreName {
@@ -134,11 +150,11 @@ func withRunTimeContext(closer func(), callback func(time.Duration)) {
 }
 
 func readFile(filepath string) *os.File {
-	file, err := os.OpenFile(filepath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0666)
+	file, err := os.OpenFile(filepath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
 	if err != nil {
 		// 目录不存在时先创建目录再重试
-		_ = os.MkdirAll(path.Dir(filepath), os.ModePerm)
-		file, err = os.OpenFile(filepath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0666)
+		_ = os.MkdirAll(path.Dir(filepath), 0700)
+		file, err = os.OpenFile(filepath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
 		if err != nil {
 			return nil
 		}

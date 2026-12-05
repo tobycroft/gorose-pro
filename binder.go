@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"sync"
 )
 
 // Map ...
@@ -86,27 +85,26 @@ type Binder struct {
 	BindPrefix string
 	// 多条map结果,传入的是string table时
 	BindAll []Data
+	// bindRowCount 最近一次查询实际扫描到的行数
+	bindRowCount int
 }
 
 var _ IBinder = &Binder{}
 
-// tableNameCache 缓存 TableName() 方法的反射解析结果, key 为 reflect.Type
-// 避免每次 Table()/Bind() 都执行 MethodByName + Call 的反射开销
-var tableNameCache sync.Map
-
-// getTableNameCached 通过缓存获取对象的 TableName() 方法结果
-func getTableNameCached(v reflect.Value) (string, bool) {
-	typ := v.Type()
-	if cached, ok := tableNameCache.Load(typ); ok {
-		return cached.(string), true
-	}
+// getTableName 通过反射调用对象的 TableName() 方法获取表名。
+// 这里刻意不做缓存: 动态表名(多租户、按月分表等)依赖调用时的状态,
+// 按类型缓存会让首个请求的表名被后续所有请求复用, 造成写错表与跨租户数据泄漏。
+// 只接受 func() string 签名, 其他签名直接忽略, 避免 Call panic 或下标越界。
+func getTableName(v reflect.Value) (string, bool) {
 	tn := v.MethodByName("TableName")
 	if !tn.IsValid() {
 		return "", false
 	}
-	name := tn.Call(nil)[0].String()
-	tableNameCache.Store(typ, name)
-	return name, true
+	mt := tn.Type()
+	if mt.NumIn() != 0 || mt.NumOut() != 1 || mt.Out(0).Kind() != reflect.String {
+		return "", false
+	}
+	return tn.Call(nil)[0].String(), true
 }
 
 // NewBinder ...
@@ -152,7 +150,7 @@ func (o *Binder) BindParse(prefix string) error {
 			// 是否设置了表名
 			switch dstVal.Kind() {
 			case reflect.Ptr, reflect.Struct:
-				if name, ok := getTableNameCached(dstVal); ok {
+				if name, ok := getTableName(dstVal); ok {
 					BindName = name
 				}
 			default:
@@ -172,7 +170,7 @@ func (o *Binder) BindParse(prefix string) error {
 			if dstVal.Kind() != reflect.Ptr {
 				return errors.New("传入的不是map指针,如:var user gorose.Map,传入 &user{}")
 			}
-			if tn, ok := getTableNameCached(dstVal); ok {
+			if tn, ok := getTableName(dstVal); ok {
 				BindName = tn
 			}
 
@@ -194,7 +192,7 @@ func (o *Binder) BindParse(prefix string) error {
 				}
 				// 检查设置表名
 				r2val := reflect.New(eltType)
-				if tn, ok := getTableNameCached(r2val); ok {
+				if tn, ok := getTableName(r2val); ok {
 					BindName = tn
 				}
 
@@ -210,7 +208,7 @@ func (o *Binder) BindParse(prefix string) error {
 				// 是否设置了表名
 				switch dstVal.Kind() {
 				case reflect.Ptr, reflect.Struct:
-					if tn, ok := getTableNameCached(br); ok {
+					if tn, ok := getTableName(br); ok {
 						BindName = tn
 					}
 				default:
@@ -220,7 +218,7 @@ func (o *Binder) BindParse(prefix string) error {
 				return fmt.Errorf("table只接收 struct,[]struct,map[string]interface{},[]map[string]interface{}的对象和地址, 但是传入的是: %T", o.GetBindOrigin())
 			}
 			// 是否设置了表名
-			if tn, ok := getTableNameCached(dstVal); ok {
+			if tn, ok := getTableName(dstVal); ok {
 				BindName = tn
 			}
 		default:
@@ -324,6 +322,16 @@ func (o *Binder) SetBindAll(arg []Data) {
 // GetBindAll ...
 func (o *Binder) GetBindAll() []Data {
 	return o.BindAll
+}
+
+// SetBindRowCount 记录最近一次查询实际扫描到的行数
+func (o *Binder) SetBindRowCount(arg int) {
+	o.bindRowCount = arg
+}
+
+// GetBindRowCount 获取最近一次查询实际扫描到的行数
+func (o *Binder) GetBindRowCount() int {
+	return o.bindRowCount
 }
 
 // ResetBinder ...

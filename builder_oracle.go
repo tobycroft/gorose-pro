@@ -16,7 +16,8 @@ const (
 
 var (
 	operatorOracle = []string{"=", ">", "<", "!=", "<>", ">=", "<=", "like", "not like",
-		"intersect", "minus", "union", "||", "in", "not in", "between", "not between"}
+		"intersect", "minus", "union", "||", "in", "not in", "between", "not between",
+		"is null", "is not null"}
 	// replaceReg 全局预编译正则, 避免 BuildReplace 每次调用都重新编译
 	replaceReg = regexp.MustCompile(`\(([^\)]+)\)`)
 )
@@ -60,6 +61,11 @@ func (b *BuilderOracle) SetDriver(dr string) *BuilderOracle {
 	return b
 }
 
+// AddFieldQuotes Oracle 使用双引号引用标识符, 不能沿用默认的反引号
+func (b *BuilderOracle) AddFieldQuotes(field string) string {
+	return b.AddFieldQuotesOracle(field)
+}
+
 // GetPlaceholder 获取占位符
 func (b *BuilderOracle) GetPlaceholder() (phstr string) {
 	// builder 为单次构建的临时对象, 无并发访问, 无需加锁
@@ -71,6 +77,15 @@ func (b *BuilderOracle) GetPlaceholder() (phstr string) {
 // BuildQueryOra ...
 func (b *BuilderOracle) BuildQueryOra() (sqlStr string, args []interface{}, err error) {
 	//b.IOrm = o
+	if err = validateSQLFragments(
+		"fields", strings.Join(b.IOrm.GetFields(), ","),
+		"group", b.IOrm.GetGroup(),
+		"having", b.IOrm.GetHaving(),
+		"order", b.IOrm.GetOrder(),
+	); err != nil {
+		b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
+		return
+	}
 	join, err := b.BuildJoin()
 	if err != nil {
 		b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
@@ -328,9 +343,22 @@ func (b *BuilderOracle) parseData(_ string, data []map[string]interface{}) (stri
 	// update or delete
 	var dataObj []string
 
-	// map 遍历的 key 天然唯一, 直接收集即可, 避免反射版 inArray 的 O(n^2) 去重
-	for key := range data[0] {
-		dataFields = append(dataFields, key)
+	if len(data) == 0 {
+		return "", "", ""
+	}
+	// 复制 map, 避免向量注入与序列化改写调用方持有的 Data
+	original := data
+	data = make([]map[string]interface{}, len(original))
+	for i, item := range original {
+		if item == nil {
+			data[i] = make(map[string]interface{})
+			continue
+		}
+		cloned := make(map[string]interface{}, len(item))
+		for k, v := range item {
+			cloned[k] = v
+		}
+		data[i] = cloned
 	}
 	// 注入延迟合并的向量字段(VecData 作用在 struct/slice 数据上时)
 	if vd := b.IOrm.GetVectorData(); len(vd) > 0 {
@@ -343,16 +371,23 @@ func (b *BuilderOracle) parseData(_ string, data []map[string]interface{}) (stri
 		}
 	}
 
+	// map 遍历的 key 天然唯一, 只收集一次以保证列名与占位符顺序一致
+	keys := make([]string, 0, len(data[0]))
+	for key := range data[0] {
+		keys = append(keys, key)
+		dataFields = append(dataFields, b.AddFieldQuotesOracle(key))
+	}
+
 	for _, item := range data {
 		// 定义1条数据的存储
 		var dataValuesSub []string
-		for _, key := range dataFields {
-			// 放入占位符
-			dataValuesSub = append(dataValuesSub, b.GetPlaceholder())
+		for _, key := range keys {
+			// 值与更新表达式复用同一个占位符, 避免编号错位
+			placeholder := b.GetPlaceholder()
+			dataValuesSub = append(dataValuesSub, placeholder)
 			// 保存真正的值(向量类型按驱动序列化)
 			b.IOrm.SetBindValues(vectorBindIfVector(item[key], b.driver))
-			// update
-			dataObj = append(dataObj, b.AddFieldQuotesOracle(key)+"="+b.GetPlaceholder())
+			dataObj = append(dataObj, b.AddFieldQuotesOracle(key)+"="+placeholder)
 		}
 		dataValues = append(dataValues, "("+strings.Join(dataValuesSub, ",")+")")
 	}
@@ -405,25 +440,7 @@ func (b *BuilderOracle) BuildHaving() string {
 
 // BuildOrder ...
 func (b *BuilderOracle) BuildOrder() string {
-	str_arr1 := strings.Split(b.IOrm.GetOrder(), ",")
-	order := strings.Builder{}
-	for i, s := range str_arr1 {
-		if i > 0 {
-			order.WriteString(",")
-		}
-		temp_arr := strings.Split(s, " ")
-		for _, s2 := range temp_arr {
-			switch strings.TrimSpace(s2) {
-			case "desc", "asc":
-				order.WriteString(" ")
-				order.WriteString(strings.TrimSpace(s2))
-
-			default:
-				order.WriteString(b.AddFieldQuotesOracle(strings.TrimSpace(s2)))
-			}
-		}
-	}
-	return If(b.IOrm.GetOrder() == "", "", " ORDER BY "+order.String()).(string)
+	return b.BuilderDefault.BuildOrder()
 }
 
 // BuildLimit ...
@@ -467,6 +484,13 @@ func (b *BuilderOracle) parseWhere(ormApi IOrm) (string, error) {
 		paramsLength := len(params)
 
 		switch paramsLength {
+		case 4: // SubWhere专用4+1参数
+			res, err := b.parseParams(params, ormApi)
+			if err != nil {
+				return res, err
+			}
+			where = append(where, condition+" "+res)
+
 		case 3: // 常规3个参数:  {"id",">",1}
 			res, err := b.parseParams(params, ormApi)
 			if err != nil {
@@ -487,7 +511,7 @@ func (b *BuilderOracle) parseWhere(ormApi IOrm) (string, error) {
 			case map[string]interface{}: // 一维数组
 				var whereArr []string
 				for key, val := range paramReal {
-					whereArr = append(whereArr, key+"="+b.GetPlaceholder())
+					whereArr = append(whereArr, b.AddFieldQuotesOracle(key)+"="+b.GetPlaceholder())
 					b.IOrm.SetBindValues(val)
 				}
 				where = append(where, condition+" ("+strings.Join(whereArr, " and ")+")")
@@ -530,6 +554,9 @@ func (b *BuilderOracle) parseWhere(ormApi IOrm) (string, error) {
 			default:
 				return "", errors.New("where data format is wrong")
 			}
+		default:
+			// 参数个数不在支持范围内时必须报错, 否则条件会被静默丢弃造成越权
+			return "", errors.New("where data format is wrong")
 		}
 	}
 
@@ -552,18 +579,43 @@ func (b *BuilderOracle) parseParams(args []interface{}, _ IOrm) (s string, err e
 	var paramsToArr []string
 
 	switch paramsLength {
-	case 3: // 常规3个参数:  {"id",">",1}
-		//if !inArray(argsReal[1], b.GetRegex()) {
-		if !inArray(argsReal[1], b.GetOperator()) {
+	case 4: // SubWhere专用4+1参数
+		field, fieldOK := argsReal[0].(string)
+		op, opOK := argsReal[1].(string)
+		conditionSQL, conditionOK := argsReal[2].(string)
+		if !fieldOK || !opOK || !conditionOK || !inArray(op, b.GetOperator()) {
 			err = errors.New("where parameter is wrong")
 			b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
 			return
 		}
 
-		paramsToArr = append(paramsToArr, b.AddFieldQuotesOracle(argsReal[0].(string)))
-		paramsToArr = append(paramsToArr, argsReal[1].(string))
+		paramsToArr = append(paramsToArr, b.AddFieldQuotesOracle(field))
+		paramsToArr = append(paramsToArr, op)
+		paramsToArr = append(paramsToArr, "("+conditionSQL+")")
 
-		switch argsReal[1] {
+		for _, item := range New(argsReal[3]).Slice() {
+			b.IOrm.SetBindValues(New(item).Interface())
+		}
+
+	case 3: // 常规3个参数:  {"id",">",1}
+		field, fieldOK := argsReal[0].(string)
+		op, opOK := argsReal[1].(string)
+		if !fieldOK || !opOK || !inArray(op, b.GetOperator()) {
+			err = errors.New("where parameter is wrong")
+			b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
+			return
+		}
+
+		paramsToArr = append(paramsToArr, b.AddFieldQuotesOracle(field))
+		paramsToArr = append(paramsToArr, op)
+
+		switch strings.Trim(strings.ToLower(op), " ") {
+		case "is null", "is not null":
+			if argsReal[2] != nil {
+				err = errors.New("where parameter is wrong")
+				b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
+				return
+			}
 		case "like", "not like":
 			paramsToArr = append(paramsToArr, b.GetPlaceholder())
 			b.IOrm.SetBindValues(argsReal[2])
@@ -577,6 +629,11 @@ func (b *BuilderOracle) parseParams(args []interface{}, _ IOrm) (s string, err e
 			paramsToArr = append(paramsToArr, "("+strings.Join(tmp, ",")+")")
 		case "between", "not between":
 			var ar2 = New(argsReal[2]).Slice()
+			if len(ar2) < 2 {
+				err = errors.New("between requires two parameters")
+				b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
+				return
+			}
 			paramsToArr = append(paramsToArr, b.GetPlaceholder()+" and "+b.GetPlaceholder())
 			b.IOrm.SetBindValues(ar2[0].Interface())
 			b.IOrm.SetBindValues(ar2[1].Interface())
@@ -585,10 +642,16 @@ func (b *BuilderOracle) parseParams(args []interface{}, _ IOrm) (s string, err e
 			b.IOrm.SetBindValues(argsReal[2])
 		}
 	case 2:
-		paramsToArr = append(paramsToArr, b.AddFieldQuotesOracle(argsReal[0].(string)))
+		field, ok := argsReal[0].(string)
+		if !ok {
+			return "", errors.New("where field must be string")
+		}
+		paramsToArr = append(paramsToArr, b.AddFieldQuotesOracle(field))
 		paramsToArr = append(paramsToArr, "=")
 		paramsToArr = append(paramsToArr, b.GetPlaceholder())
 		b.IOrm.SetBindValues(argsReal[1])
+	default:
+		return "", errors.New("where parameter is wrong")
 	}
 
 	return strings.Join(paramsToArr, " "), nil

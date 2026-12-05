@@ -78,6 +78,26 @@ func NewEngin(conf ...interface{}) (e *Engin, err error) {
 	return engin, err
 }
 
+// Close 关闭 Engin 持有的连接池与日志句柄。
+// Session/Orm 的 Close 只释放自身资源, 进程退出前应调用本方法。
+func (c *Engin) Close() {
+	if c.dbs != nil {
+		for _, db := range c.dbs.master {
+			if db != nil {
+				_ = db.Close()
+			}
+		}
+		for _, db := range c.dbs.slave {
+			if db != nil {
+				_ = db.Close()
+			}
+		}
+	}
+	if l, ok := c.logger.(interface{ Close() }); ok {
+		l.Close()
+	}
+}
+
 // Use ...
 func (c *Engin) Use(closers ...func(e *Engin)) {
 	for _, closer := range closers {

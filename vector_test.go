@@ -197,7 +197,7 @@ func TestVector_OrderMssql(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log(sqlStr, args)
-	if !strings.Contains(sqlStr, "VECTOR_DISTANCE('cosine', `embedding`, ?)") {
+	if !strings.Contains(sqlStr, "VECTOR_DISTANCE('cosine', [embedding], ?)") {
 		t.Fatalf("sql错误: %s", sqlStr)
 	}
 }
