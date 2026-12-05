@@ -58,7 +58,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "上一个稳定版本 ${prev} -> 本次发布 ${next}"
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         if: steps.version.outputs.skip != 'true'
         with:
           go-version-file: go.mod
