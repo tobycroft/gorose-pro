@@ -6,6 +6,8 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  # gh label create 需要 issues: write, 缺失时标签创建失败会导致 job 直接红
+  issues: write
 
 jobs:
   automerge:
@@ -25,20 +27,27 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # 当前 master 上 TestSession_Transaction 失败, 因此自动合并只卡 build + vet。
-      # 该用例修好后在下面补一步 `go test ./...` 即可收紧闸门。
+      # initTable 已改为幂等种子数据, 干净环境下 test 可稳定通过, 闸门收紧到 test
       - name: Build
         run: go build ./...
 
       - name: Vet
         run: go vet ./...
 
+      - name: Test
+        run: go test ./...
+
       - name: 主版本升级转人工确认
         if: steps.metadata.outputs.update-type == 'version-update:semver-major'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr edit "$PR_URL" --add-label "manual-review"
+        run: |
+          # 标签不存在时先创建, 否则 gh pr edit --add-label 会以 'not found' 失败
+          gh label create manual-review --color FBCA04 \
+            --description "需要人工确认后再合并" --force || true
+          gh pr edit "$PR_URL" --add-label "manual-review" \
+            || echo "::warning::无法添加 manual-review 标签, 该 PR 不会自动合并, 请人工处理"
 
       - name: 合并
         if: steps.metadata.outputs.update-type != 'version-update:semver-major'

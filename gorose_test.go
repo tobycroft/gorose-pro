@@ -1,7 +1,6 @@
 package gorose
 
 import (
-	"fmt"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -20,6 +19,10 @@ func initDB() *Engin {
 	return e
 }
 
+// initTable 建表并保证种子数据存在。
+// 不能用 CREATE TABLE 的 RowsAffected 判断是否首次建表(sqlite 下恒为 0),
+// 否则 CI 的全新库永远灌不到数据, 依赖 uid=3 的用例会失败。
+// 这里用带固定 uid 的 INSERT OR IGNORE, 既幂等又不依赖自增序列的当前值。
 func initTable(e *Engin) {
 	var sql = `CREATE TABLE IF NOT EXISTS "users" (
 	 "uid" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
@@ -27,21 +30,14 @@ func initTable(e *Engin) {
 	 "age" integer NOT NULL default 0
 )`
 	var s = e.NewSession()
-	var err error
-	var aff int64
 
-	aff, err = s.Execute(sql)
-	if err != nil {
-		return
-	}
-	if aff == 0 {
-		return
-	}
-
-	aff, err = s.Execute("insert into users(name,age) VALUES(?,?),(?,?),(?,?)",
-		"fizz", 18, "gorose", 19, "fizzday", 20)
-	if err != nil {
+	if _, err := s.Execute(sql); err != nil {
 		panic(err.Error())
 	}
-	fmt.Println("初始化数据和表成功:", aff)
+
+	if _, err := s.Execute(
+		"insert or ignore into users(uid,name,age) VALUES(?,?,?),(?,?,?),(?,?,?)",
+		1, "fizz", 18, 2, "gorose", 19, 3, "fizzday", 20); err != nil {
+		panic(err.Error())
+	}
 }
