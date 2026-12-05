@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'go.mod'
+      - 'go.sum'
+
+concurrency:
+  group: release-master
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 计算下一个版本号
+        id: version
+        run: |
+          set -euo pipefail
+          prev=$(git tag --list 'v*' --sort=-v:refname \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+          if [ -z "$prev" ]; then
+            prev="v0.0.0"
+            has_prev=false
+          else
+            has_prev=true
+          fi
+          major=$(printf '%s' "$prev" | cut -d. -f1 | tr -d 'v')
+          minor=$(printf '%s' "$prev" | cut -d. -f2)
+          patch=$(printf '%s' "$prev" | cut -d. -f3)
+          next="v${major}.${minor}.$((patch + 1))"
+
+          # 只有 go.mod 里的依赖版本真的变了才算一次依赖升级。
+          # 仅 go.sum 校验和变动（例如补提交 go.sum、go mod tidy）不发布。
+          skip=false
+          if [ "$has_prev" = "true" ] && git diff --quiet "${prev}..HEAD" -- go.mod; then
+            skip=true
+            echo "go.mod 相比 ${prev} 无变化，跳过本次发布"
+          fi
+          if git rev-parse -q --verify "refs/tags/${next}" >/dev/null; then
+            echo "::error::标签 ${next} 已存在，终止发布"
+            exit 1
+          fi
+          {
+            echo "prev=${prev}"
+            echo "next=${next}"
+            echo "has_prev=${has_prev}"
+            echo "skip=${skip}"
+          } >> "$GITHUB_OUTPUT"
+          echo "上一个稳定版本 ${prev} -> 本次发布 ${next}"
+
+      - uses: actions/setup-go@v5
+        if: steps.version.outputs.skip != 'true'
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        if: steps.version.outputs.skip != 'true'
+        run: go build ./...
+
+      - name: Vet
+        if: steps.version.outputs.skip != 'true'
+        run: go vet ./...
+
+      - name: 生成升级说明
+        if: steps.version.outputs.skip != 'true'
+        env:
+          PREV: ${{ steps.version.outputs.prev }}
+          HAS_PREV: ${{ steps.version.outputs.has_prev }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## 升级原因"
+            echo
+            if [ "$HAS_PREV" = "true" ]; then
+              reasons=$(git log --no-merges --format='- %s (`%h`)' "${PREV}..HEAD" -- go.mod go.sum || true)
+              if [ -n "$reasons" ]; then
+                printf '%s\n' "$reasons"
+              else
+                echo "- 依赖版本更新（明细见下方）"
+              fi
+            else
+              echo "- 首次发布"
+            fi
+            echo
+            echo "## 依赖变更"
+            echo
+            echo '```diff'
+            if [ "$HAS_PREV" = "true" ]; then
+              git diff "${PREV}..HEAD" -- go.mod
+            else
+              cat go.mod
+            fi
+            echo '```'
+            echo
+            echo "## 区间内全部提交"
+            echo
+            if [ "$HAS_PREV" = "true" ]; then
+              git log --no-merges --format='- %s (`%h`)' "${PREV}..HEAD"
+            fi
+            echo
+            echo "---"
+            echo "自动发布：检测到 \`go.mod\` 依赖升级，版本号按 patch +0.0.1 递增。"
+          } > release-notes.md
+          cat release-notes.md
+
+      - name: 打标签并发布 Release
+        if: steps.version.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          gh release create "$NEXT" \
+            --target "$GITHUB_SHA" \
+            --title "$NEXT" \
+            --notes-file release-notes.md

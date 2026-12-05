@@ -19,4 +19,3 @@ glide.lock
 *.out
 *.sqlite
 *.log
-/go.sum
