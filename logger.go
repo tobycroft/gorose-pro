@@ -172,11 +172,20 @@ func (l *Logger) rotate(key string, f *os.File) *os.File {
 	return file
 }
 
+// sanitizeLogMessage 转义换行与控制字符, 避免 SQL 片段里的 \n 伪造日志行
+func sanitizeLogMessage(msg string) string {
+	if !strings.ContainsAny(msg, "\r\n") {
+		return msg
+	}
+	replacer := strings.NewReplacer("\r\n", `\n`, "\r", `\r`, "\n", `\n`)
+	return replacer.Replace(msg)
+}
+
 func (l *Logger) write(ll LogLevel, filename string, msg string, runtime string) {
 	now := time.Now()
 	date := now.Format("20060102")
 	datetime := now.Format("2006-01-02 15:04:05")
-	content := fmt.Sprintf("[%v] [%v] %v --- %v\n", ll.String(), datetime, runtime, msg)
+	content := fmt.Sprintf("[%v] [%v] %v --- %v\n", ll.String(), datetime, runtime, sanitizeLogMessage(msg))
 
 	l.mu.Lock()
 	defer l.mu.Unlock()

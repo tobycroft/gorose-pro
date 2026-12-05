@@ -110,9 +110,17 @@ db.Join("profiles", "p.uid=" + id)
 - `Count`、`Sum`、`Avg`、`Max`、`Min`、`Column` 的字段参数会作为标识符引用，支持合法限定字段和聚合字段前的 `DISTINCT`；复杂聚合表达式不再作为原始 SQL 放行。
 - 子查询状态在 `Table` 覆盖或 `Reset` 后清除，避免复用 ORM 时把普通表名误当作原始子查询 SQL。
 - `Truncate` 会引用表名；子查询 alias 和 savepoint 名称也会引用。
+- `Data` 中的 `nil` 绑定为真正的 SQL `NULL`，不再是字面量字符串 `"null"`。
 - PostgreSQL 的标识符由失败放行改为安全引用。
 - Oracle 改用双引号引用标识符，MSSQL 改用方括号并转义 `]`；`Fields`/`Group` 中的简单字段名和 `Order` 的方向会被规范化，例如 `Order("uid desc")` 生成 ``ORDER BY `uid` DESC``。
-- `Data` 中的 `nil` 绑定为真正的 SQL `NULL`，不再是字面量字符串 `"null"`。
+- MSSQL 的方括号标识符只接受结构良好的 `[name]`：内部出现裸 `[`、裸 `]`、分号、引号、反引号或控制字符时不再原样放行，而是整体转义为单个标识符。`[a] or 1=1 --[b]` 之类的输入不会再突破引号边界。
+- `Where`/`OrWhere`/`SubWhere` 的条件参数个数不在 1~4 范围内时直接报错，不再静默丢弃该条件。此前个数 ≥5 会生成不带 `WHERE` 的语句，可能造成越权读取。
+- `SubWhere` 的第三个参数（条件片段）与 `Fields`/`Group`/`Order`/`Having` 使用同一套边界校验：注释、分号、不匹配括号、堆叠语句关键字会报错；`?` 与 `:N` 占位符允许出现。
+- Oracle 的 `Insert`/`Update`/`Replace` 在数据解析不出任何列时与默认构造器一致，返回“传入数据为空”，不再拼出 `INSERT INTO t () VALUES` 这类非法语句，也不会因缺少 `=` 分隔而 panic。
+- `Session.Execute` 会跳过前置空白与 SQL 注释后比对首个关键字，`/*x*/select ...`、`WITH ... SELECT`、`(select ...)` 等只读语句会被拒绝，请改用 `Query`。
+- `Limit`/`Offset` 为负数时不输出对应子句；`Page` 的 offset 用 int64 计算并钳制上限，避免大页码乘积溢出成负数 `OFFSET`。
+- SQL/慢查询/错误日志会把消息中的换行转义为 `\n` 字面量，业务数据中的换行无法伪造额外日志行。
+- 事务内复用同一个 ORM 对象时，语句构建完成后的状态重置会保留表绑定，第二条语句不会再退化成空表名。
 - SQL/慢查询日志只写语句骨架（不含绑定参数），日志文件权限为 0600，超过 32MiB 轮转为 `.1`，日志目录拒绝 `..` 路径穿越；进程退出前可调用 `Engin.Close()` 释放连接池和日志句柄。
 - 若需防止已公开漏洞的自动升级 PR，还需在 GitHub 仓库设置中开启 Dependabot security updates；workflow 文件本身不能启用该开关。
 

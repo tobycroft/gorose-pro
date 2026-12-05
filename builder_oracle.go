@@ -198,6 +198,13 @@ func (b *BuilderOracle) BuildExecuteOra(operType string) (sqlStr string, args []
 			return
 		}
 		update, insertkey, insertval = b.BuildData(operType)
+		// 与默认构造器保持一致: 数据解析不出任何列时必须报错,
+		// 否则会拼出 INSERT INTO t () VALUES / UPDATE t SET  这类非法语句
+		if update == "" && insertkey == "" {
+			err = errors.New("传入数据为空")
+			b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
+			return
+		}
 	}
 	where := ""
 	switch operType {
@@ -269,7 +276,12 @@ func (b *BuilderOracle) BuildReplace(update, where string) (select_sql, on_sql, 
 	}
 	data1 := strings.Split(update, ",")
 	for i, data := range data1 {
-		data_kv := strings.Split(data, "=")
+		// 用 SplitN 限制为 2 段: update 的值部分本身就是 :N 占位符,
+		// 不会再含 "="; 若列名内含 "=" 也只切成两段, 避免 data_kv[1] 越界 panic
+		data_kv := strings.SplitN(data, "=", 2)
+		if len(data_kv) < 2 {
+			return "", "", "", "", "", errors.New("replace 数据格式有误: " + data)
+		}
 		if i > 0 {
 			selSQL.WriteString(",")
 			keysSQL.WriteString(",")
@@ -449,7 +461,7 @@ func (b *BuilderOracle) BuildLimit() string {
 	//	return ""
 	//}
 
-	if b.GetLimit() == 0 {
+	if b.GetLimit() <= 0 {
 		return ""
 	}
 
@@ -462,7 +474,7 @@ func (b *BuilderOracle) BuildLimit() string {
 	} else {
 		limitStr = fmt.Sprintf(" where rownum < %d", endRow)
 	}
-	return If(b.IOrm.GetLimit() == 0, "", limitStr).(string)
+	return limitStr
 }
 
 // BuildOffset ...
@@ -555,6 +567,10 @@ func (b *BuilderOracle) parseWhere(ormApi IOrm) (string, error) {
 				return "", errors.New("where data format is wrong")
 			}
 		default:
+			// 空参数列表视为无条件, 保持 no-op
+			if paramsLength == 0 {
+				continue
+			}
 			// 参数个数不在支持范围内时必须报错, 否则条件会被静默丢弃造成越权
 			return "", errors.New("where data format is wrong")
 		}
@@ -585,6 +601,11 @@ func (b *BuilderOracle) parseParams(args []interface{}, _ IOrm) (s string, err e
 		conditionSQL, conditionOK := argsReal[2].(string)
 		if !fieldOK || !opOK || !conditionOK || !inArray(op, b.GetOperator()) {
 			err = errors.New("where parameter is wrong")
+			b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
+			return
+		}
+		// SubWhere 的条件片段无法参数化, 必须做注入边界校验
+		if err = validateSQLFragment("sub where", conditionSQL); err != nil {
 			b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
 			return
 		}

@@ -179,6 +179,35 @@ func (FieldQuotesDefault) AddFieldQuotesOracle(field string) string {
 	return quoteIdentifier(field, `"`)
 }
 
+// validBracketIdentifier 判断片段是否为结构良好的 [identifier]。
+// 必须整体以 [ 开头、] 结尾, 且内部不含裸 [ / 裸 ], 也不含分号、引号、
+// 反引号或控制字符。只有通过校验的片段才允许原样返回, 其余一律走整体转义,
+// 否则 "[a] or 1=1 --[b]" 这类片段会闭合括号后逃逸成注入。
+func validBracketIdentifier(part string) bool {
+	if len(part) < 3 || part[0] != '[' || part[len(part)-1] != ']' {
+		return false
+	}
+	inner := part[1 : len(part)-1]
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		switch {
+		case c == '[':
+			return false
+		case c == ']':
+			// 内部 ] 只能是转义对 ]]
+			if i+1 >= len(inner) || inner[i+1] != ']' {
+				return false
+			}
+			i++
+		case c < 0x20 || c == 0x7f:
+			return false
+		case c == ';' || c == '\'' || c == '"' || c == '`':
+			return false
+		}
+	}
+	return true
+}
+
 // quoteBracketIdentifier 按 MSSQL 的 [identifier] 规则引用字段, 内部的 ] 转义为 ]]。
 func quoteBracketIdentifier(identifier string) string {
 	var parts []string
@@ -209,7 +238,11 @@ func quoteBracketIdentifier(identifier string) string {
 			continue
 		}
 		if strings.HasPrefix(part, "[") && strings.HasSuffix(part, "]") && len(part) > 2 {
-			continue
+			// 只接受结构良好的方括号标识符, 否则落到下方整体转义,
+			// 避免 "[a] or 1=1 --[b]" 原样透传闭合括号造成注入
+			if validBracketIdentifier(part) {
+				continue
+			}
 		}
 		parts[i] = "[" + strings.ReplaceAll(part, "]", "]]") + "]"
 	}
@@ -317,7 +350,9 @@ func validateSQLFragment(name, fragment string) error {
 		return fmt.Errorf("%s 括号不匹配", name)
 	}
 	for _, c := range fragment {
-		if unicode.IsLetter(c) || unicode.IsDigit(c) || strings.ContainsRune("_.*,()+-<>=!%|& '\"`", c) {
+		// ? 与 : 用于 SubWhere 中的绑定占位符(mysql 的 ? / oracle 的 :N),
+		// 二者均无法闭合引号或开启注释, 不影响其余边界校验
+		if unicode.IsLetter(c) || unicode.IsDigit(c) || strings.ContainsRune("_.*,()+-<>=!%|&?'\": `", c) {
 			continue
 		}
 		return fmt.Errorf("%s 含不允许的字符 %q", name, c)

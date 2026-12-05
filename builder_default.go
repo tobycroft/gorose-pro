@@ -584,7 +584,12 @@ func (b *BuilderDefault) BuildLimit() string {
 	//if b.IOrm.GetUnion() != nil {
 	//	return ""
 	//}
-	return If(b.IOrm.GetLimit() == 0, "", " LIMIT "+strconv.Itoa(b.IOrm.GetLimit())).(string)
+	// 负数或 0 均不输出 LIMIT: LIMIT -1 在部分驱动下会被当作"无限制"
+	limit := b.IOrm.GetLimit()
+	if limit <= 0 {
+		return ""
+	}
+	return " LIMIT " + strconv.Itoa(limit)
 }
 
 // BuildOffset ...
@@ -595,7 +600,12 @@ func (b *BuilderDefault) BuildOffset() string {
 	if b.IOrm.GetUnion() != nil {
 		return ""
 	}
-	return If(b.IOrm.GetOffset() == 0, "", " OFFSET "+strconv.Itoa(b.IOrm.GetOffset())).(string)
+	// 负数 OFFSET 无意义, 且可能是 Page 计算溢出后的结果, 直接丢弃
+	offset := b.IOrm.GetOffset()
+	if offset <= 0 {
+		return ""
+	}
+	return " OFFSET " + strconv.Itoa(offset)
 }
 
 // parseWhere : parse where condition
@@ -744,6 +754,13 @@ func (b *BuilderDefault) parseWhere(ormApi IOrm) (string, error) {
 			default:
 				return "", errors.New("where data format is wrong3")
 			}
+		case 0:
+			// 空参数列表(如条件调用的 OrWhere())视为无条件, 保持 no-op
+			continue
+		default:
+			// 参数个数不在支持范围内(≥5)时必须报错, 否则条件会被静默丢弃,
+			// 生成不带 WHERE 的语句造成越权读取
+			return "", errors.New("where data format is wrong: unsupported parameter count")
 		}
 	}
 
@@ -777,6 +794,12 @@ func (b *BuilderDefault) parseParams(args []interface{}, _ IOrm) (s string, err 
 		conditionSQL, conditionOK := argsReal[2].(string)
 		if !ok || !conditionOK || !inArray(argsReal[1], b.GetOperator()) {
 			err = errors.New("where parameter is wrong")
+			b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
+			return
+		}
+		// SubWhere 的条件片段无法参数化, 必须做注入边界校验,
+		// 否则 "1=1) OR (1=1" 可闭合外层括号后逃逸
+		if err = validateSQLFragment("sub where", conditionSQL); err != nil {
 			b.IOrm.GetISession().GetIEngin().GetLogger().Error(err.Error())
 			return
 		}

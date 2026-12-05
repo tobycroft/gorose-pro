@@ -1,6 +1,7 @@
 package gorose
 
 import (
+	"math"
 	"strings"
 )
 
@@ -201,7 +202,12 @@ func (dba *Orm) Page(page int) IOrm {
 	if page < 1 {
 		page = 1
 	}
-	dba.offset = (page - 1) * limit
+	// 用 int64 计算再钳制到 int 上限, 避免大 page * limit 溢出成负数 OFFSET
+	offset := int64(page-1) * int64(limit)
+	if offset < 0 || offset > math.MaxInt32 {
+		offset = math.MaxInt32
+	}
+	dba.offset = int(offset)
 	return dba
 }
 
@@ -489,7 +495,21 @@ func (dba *Orm) BuildSql(operType ...string) (a string, b []interface{}, err err
 	// 如果是事务, 因为需要复用单一对象, 故参数会产生感染
 	// 所以, 在这里做一下数据绑定重置操作
 	if dba.GetISession().GetTransaction() {
+		// 事务内同一个 Orm 会被连续复用, 重置时必须保留表绑定,
+		// 否则第二条语句会退化成空表名 (SELECT * FROM ``)
+		bindName, bindPrefix := "", ""
+		if ib := dba.GetISession().GetIBinder(); ib != nil {
+			bindName = ib.GetBindName()
+			bindPrefix = ib.GetBindPrefix()
+		}
 		dba.Reset()
+		if bindName != "" {
+			if ib := dba.GetISession().GetIBinder(); ib != nil {
+				ib.SetBindName(bindName)
+				ib.SetBindPrefix(bindPrefix)
+				dba.table = bindName
+			}
+		}
 	} else {
 		dba.ResetWithOutNewApi()
 	}

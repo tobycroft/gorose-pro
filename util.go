@@ -149,6 +149,49 @@ func withRunTimeContext(closer func(), callback func(time.Duration)) {
 	callback(timeduration)
 }
 
+// leadingSQLKeyword 跳过空白与前置 SQL 注释, 返回语句的首个关键字(小写)。
+// Session.Execute 用它判断是否为只读语句, 避免 /*...*/ 或 -- 前缀绕过。
+func leadingSQLKeyword(sql string) string {
+	i := 0
+	for i < len(sql) {
+		c := sql[i]
+		// 空白
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			i++
+			continue
+		}
+		// 块注释 /* ... */
+		if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			end := strings.Index(sql[i+2:], "*/")
+			if end < 0 {
+				return ""
+			}
+			i += 2 + end + 2
+			continue
+		}
+		// 行注释 -- ... 到行尾
+		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+			end := strings.IndexAny(sql[i+2:], "\r\n")
+			if end < 0 {
+				return ""
+			}
+			i += 2 + end
+			continue
+		}
+		break
+	}
+	start := i
+	for i < len(sql) {
+		c := sql[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			i++
+			continue
+		}
+		break
+	}
+	return strings.ToLower(sql[start:i])
+}
+
 func readFile(filepath string) *os.File {
 	file, err := os.OpenFile(filepath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
 	if err != nil {

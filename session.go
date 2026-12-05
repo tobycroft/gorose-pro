@@ -332,8 +332,10 @@ func (s *Session) Execute(sqlstring string, args ...interface{}) (rowsAffected i
 		s.GetIEngin().GetLogger().Error(err.Error())
 		return
 	}
-	var operType = strings.ToLower(trimmedSQL[0:6])
-	if operType == "select" {
+	// 取跳过前置空白与注释后的首个关键字, 避免 "/*x*/select 1" 这类前缀绕过
+	var operType = leadingSQLKeyword(trimmedSQL)
+	switch operType {
+	case "select", "show", "describe", "desc", "explain", "pragma":
 		err = errors.New("Execute does not allow select operations, please use Query")
 		s.GetIEngin().GetLogger().Error(err.Error())
 		return
